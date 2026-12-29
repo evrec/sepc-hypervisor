@@ -70,27 +70,28 @@ python -I tools\memreader.py walk 0 0xfffff78000000000
 python -I tools\memreader.py phys 0x1000 64
 ```
 
-The second command reads `KUSER_SHARED_DATA` at its kernel address. A CR3 of `0` means the address space of the calling process; pass another CR3 to read a different one.
+This is `info` answering from this release, with Windows running on 6 cores:
+
+![Output of memreader.py info: build sepc-2026-12-29, six active cores with their exit counters](images/memreader-info.png)
+
+The `virt` example reads `KUSER_SHARED_DATA` at its kernel address. A CR3 of `0` means the address space of the calling process; pass another CR3 to read a different one.
 
 The reader places a request in a locked page and executes `CPUID` with leaf `0x13371337`. SEPC answers only if the page carries the 256-bit key that `-Channel On` generates. The key is stored in `C:\ProgramData\sepc\channel-key.txt`, readable by administrators only. Anyone who has it can read all memory, so keep it private and turn the channel off when you do not need it. The channel cannot write guest memory.
 
 ## Status
 
-Measured on the machine above, on the development build this source comes from:
+This release (`sepc-2026-12-29`) boots Windows to the desktop with 6 cores on the machine above, and its memory reader answers. The figures below were measured on the development build it comes from, which has the same logic:
 
 | Measurement | Result |
 |---|---|
-| Boot to desktop, 6 cores | works, with the workaround below |
 | Memory reader round trip | 5.4 µs median, 2.4 ms worst of 1000 |
 | `CPUID` from Windows | 6.6 µs, against 0.42 µs without SEPC |
 | Time spent in SEPC | 4.7 to 7.8% of each core over a 6 s window |
 
-For this release the identifiers and messages were translated to English and the comments removed. It builds, but **this exact build has not been booted yet**.
-
 **Known limits**
 
 - **Freezes during Windows startup.** With 6 cores, 9 of 9 recorded freezes came 22 to 28 seconds after the kernel started. The suspected trigger is the small VM that the Windows container service creates at that point, but the root cause is still open. The workaround is `sc.exe config CmService start= disabled`, which also disables Windows Sandbox and Windows containers. `start= auto` restores it. Avoid WSL, Docker and Hyper-V VMs for now.
-- **It is not stable.** Only one boot with the workaround has been recorded so far.
+- **Stability is not proven yet.** With the workaround, only two boots to the desktop have been recorded: one with the development build and one with this release.
 - **It is detectable.** Timing checks can notice the extra cost of exits. Hiding is not a goal.
 - **`info` reports `nt_base` and `sk_base` as zero** when running under Hyper-V.
 
