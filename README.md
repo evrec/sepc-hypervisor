@@ -17,6 +17,16 @@ SEPC is a Type-1 hypervisor for Intel VT-x, written in Rust. It starts from UEFI
 3. Exits from Windows are reflected to Hyper-V, except those SEPC must handle itself.
 4. Guest memory is identity-mapped through EPT. SEPC sets no hooks and hides no pages.
 
+### Keeping the hardware real
+
+SEPC changes as little as possible of the machine Hyper-V sees. When Hyper-V executes `CPUID`, SEPC runs the same instruction on the same core and returns the processor's own answer, with nothing added or removed:
+
+```rust
+let (a, b, c, d) = crate::vmm::cpuid(leaf, sub);
+```
+
+Memory stays where it is, and the clock is not adjusted to cover the time SEPC takes. [Keeping the hardware real](docs/HARDWARE-PASS-THROUGH.md) walks through the code, lists the exceptions, and shows how Hyper-V checks for a hypervisor below it.
+
 ### Source layout
 
 | Path | Content |
