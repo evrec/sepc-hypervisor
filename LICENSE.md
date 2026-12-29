@@ -2,21 +2,11 @@
 
 Required Notice: Copyright (c) 2026 evrec (https://github.com/evrec)
 
-SEPC is licensed to you under the PolyForm Noncommercial License 1.0.0, reproduced in full below, together with the following additional conditions. They apply to all your licenses. If they conflict with the text below, these conditions prevail.
+Required Notice: SEPC by evrec, https://github.com/evrec/sepc-hypervisor
 
-## Additional Conditions
+Required Notice: Any commercial use requires prior written permission from evrec, see https://github.com/evrec/sepc-hypervisor#commercial-use
 
-### 1. No commercial use
-
-You may not use the software, or any new work based on it, for commercial advantage or monetary gain. This includes selling it, including it in a paid product or service, and using it to provide paid services. Commercial use requires prior written permission from the licensor. The uses that the terms below permit to noncommercial organizations stay permitted.
-
-### 2. Credit
-
-If you publish, present, distribute or make available to others the software, a new work based on it, or results obtained with it, you must give visible credit to the author, in a place where readers or users can reasonably find it. The credit must include the name "SEPC", the author "evrec" and a link to the original repository. If you changed the software, you must say so. The credit must not suggest that the author endorses you or your work.
-
-### 3. Third-party code
-
-Parts of the software come from other authors and stay under their own licenses, listed in `THIRD-PARTY-NOTICES.txt`. These terms do not restrict the rights those licenses give you over those parts.
+SEPC is licensed under the PolyForm Noncommercial License 1.0.0, reproduced in full below. Parts of the software come from other authors and stay under their own licenses, listed in `THIRD-PARTY-NOTICES.txt`.
 
 ---
 

@@ -97,8 +97,25 @@ This release (`sepc-2026-12-29`) boots Windows to the desktop with 6 cores on th
 
 ## Credits
 
-The VMX bring-up in `vmm.rs` is adapted from [illusion-rs](https://github.com/memN0ps/illusion-rs) by memN0ps, under the MIT license (see `THIRD-PARTY-NOTICES.txt`). The capture and launch design follows Satoshi Tanda's Hypervisor-101-in-Rust and Hello-VT-rp.
+The VMX bring-up in `vmm.rs` is adapted from [illusion-rs](https://github.com/memN0ps/illusion-rs) by memN0ps. The capture and launch design follows Satoshi Tanda's [Hypervisor-101-in-Rust](https://github.com/tandasat/Hypervisor-101-in-Rust) and [Hello-VT-rp](https://github.com/tandasat/Hello-VT-rp). All three projects use the MIT license; the notices for the code adapted here are in `THIRD-PARTY-NOTICES.txt`.
 
 ## License
 
-Copyright (c) 2026 evrec. SEPC is free for **noncommercial** use, including research, study and personal projects. **Commercial use requires written permission.** If you publish, present or redistribute SEPC, work based on it or results obtained with it, you must credit "SEPC by evrec" with a link to this repository. The full terms are in [LICENSE.md](LICENSE.md), based on the PolyForm Noncommercial License 1.0.0.
+Copyright (c) 2026 evrec. SEPC is released under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). For any noncommercial purpose, such as hobby projects, learning or research, you can run it, study it, change it and share your own version. Every copy you share must come with the license text or its link, and with the `Required Notice:` lines at the top of `LICENSE.md`. If you publish results obtained with SEPC, please credit "SEPC by evrec" and link to this repository.
+
+### Commercial use
+
+**Any commercial use needs written permission from evrec first.** The license does not cover it in any form, for example:
+
+- selling SEPC or a modified version, alone or as part of another product
+- using it for a paid service, for consulting or for any other paid work
+- using it inside a business, even if nothing is sold
+- building a commercial product that downloads, links or launches SEPC, even if it only points to this repository and does not ship a copy
+
+To ask for permission, [open an issue](https://github.com/evrec/sepc-hypervisor/issues/new?title=Commercial%20license) before you start. Issues are public, so leave out confidential details.
+
+Schools, universities, charities and public bodies can use SEPC under the terms of the license without asking.
+
+### Contributions
+
+By opening a pull request, you agree that evrec can also license your contribution under other terms, including commercial ones.
