@@ -95,6 +95,8 @@ class Channel:
         _, cores = struct.unpack_from('<II', d, 0)
         names = ('tsc_hz', 'tsc', 'ram_top', 'eptp12', 'caller_cr3', 'nt_base', 'sk_base', 'hv_base')
         r = dict(zip(names, struct.unpack_from('<8Q', d, 8)))
+        attest, = struct.unpack_from('<Q', d, 0x68)
+        r['boot_attestation'] = attest_text(attest)
         r['build'] = d[0x170:0x190].split(b'\0')[0].decode('ascii', 'replace')
         r['served_by_core'] = core
         r['cores'] = []
@@ -115,6 +117,15 @@ class Channel:
                 yield 'PA', entry, (entry & PA_MASK & ~(size - 1)) | (va & (size - 1))
                 return
             table = entry & PA_MASK
+
+
+def attest_text(word):
+    if not word & 0x4:
+        return 'not run'
+    relocs = word >> 32
+    scratch = 'ok' if word & 0x2 else 'ko'
+    verdict = 'PASS' if word & 0x1 else 'FAILED'
+    return f'{verdict} (relocs={relocs}, scratch={scratch})'
 
 
 def read_key(path):

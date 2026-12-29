@@ -271,6 +271,7 @@ unsafe fn block_info(n: *mut Nested, cr3: u64, out: &mut [u8]) -> u32 {
     cl::put_u64(out, 0x50, unsafe { ptr::read_volatile(ptr::addr_of!(CLOCK_INJ_N)) });
     cl::put_u64(out, 0x58, SERVED.load(RLX));
     cl::put_u64(out, 0x60, REJECTED.load(RLX));
+    cl::put_u64(out, 0x68, crate::rtimg::attest_word());
     let mut k = 0usize;
     while k < 64 {
         cl::put_u32(out, 0x70 + 4 * k, unsafe { ptr::read_volatile(ptr::addr_of!(HB_RAG[k])) });

@@ -1,4 +1,5 @@
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::table::boot::{AllocateType, BootServices, MemoryType};
 use uefi::Handle;
@@ -22,6 +23,22 @@ pub fn last_fail() -> (u64, u64) {
 
 pub fn last_ctx() -> (u64, u64, u64) {
     unsafe { IMG_CTX }
+}
+
+/// Boot-attestation verdict, published once `self_test` has run so it can be
+/// surfaced long after boot (e.g. through the in-band channel). Layout:
+///   bit 0  = image self-test passed
+///   bit 1  = scratch (writable-static) check passed
+///   bit 2  = attestation completed (distinguishes "ran and failed" from "never ran")
+///   bits 32..63 = relocations applied
+pub const ATTEST_OK: u64 = 1 << 0;
+pub const ATTEST_SCRATCH_OK: u64 = 1 << 1;
+pub const ATTEST_DONE: u64 = 1 << 2;
+
+static ATTEST: AtomicU64 = AtomicU64::new(0);
+
+pub fn attest_word() -> u64 {
+    ATTEST.load(Ordering::Relaxed)
 }
 
 pub struct RuntimeImage {
@@ -276,6 +293,13 @@ pub fn self_test(img: &RuntimeImage) -> TestReport {
     let orig_ok = r.orig_sum != PROBE_SENTINEL && r.orig_sum != 0 && s_orig() == 1;
 
     r.ok = orig_ok && sums_match(&r) && second != PROBE_SENTINEL && r.scratch_ok && img.relocs > 0;
+
+    let word = ATTEST_DONE
+        | if r.ok { ATTEST_OK } else { 0 }
+        | if r.scratch_ok { ATTEST_SCRATCH_OK } else { 0 }
+        | ((img.relocs as u64) << 32);
+    ATTEST.store(word, Ordering::Relaxed);
+
     r
 }
 
