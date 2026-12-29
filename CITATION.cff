@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "If you use SEPC or results obtained with it, please cite it as below."
+title: "SEPC: Type-1 UEFI hypervisor running Windows with nested Hyper-V"
+type: software
+authors:
+  - name: evrec
+repository-code: "https://github.com/evrec/sepc-hypervisor"
+date-released: 2026-12-29

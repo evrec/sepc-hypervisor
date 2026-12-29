@@ -1,0 +1,8 @@
+target/
+__pycache__/
+*.efi
+*.pfx
+*.key
+*.pem
+*.log
+channel-key.txt

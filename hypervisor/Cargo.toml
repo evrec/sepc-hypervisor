@@ -1,0 +1,17 @@
+[package]
+name = "thinhv"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE.md"
+publish = false
+description = "SEPC: Type-1 UEFI hypervisor that runs Windows with nested Hyper-V"
+
+[dependencies]
+uefi = { version = "0.28.0", features = ["alloc", "global_allocator", "logger", "panic_handler"] }
+log = "0.4"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

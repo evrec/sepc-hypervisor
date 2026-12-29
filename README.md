@@ -1,0 +1,103 @@
+# SEPC
+
+SEPC is a Type-1 hypervisor for Intel VT-x, written in Rust. It starts from UEFI before Windows, then boots Windows with **Hyper-V running nested inside it**. From below, it can read the physical and virtual memory of the running system. No driver is loaded in Windows.
+
+> **Research code.** It changes how a machine boots, and freezes are a known problem. Use a test machine you own, with a backup and a recovery USB stick.
+
+## How it works
+
+| Level | What runs there | Role |
+|---|---|---|
+| L0 | SEPC (`thinhv.efi`) | owns VMX root mode on every core |
+| L1 | Hyper-V (`hvix64.exe`) | believes it owns the hardware |
+| L2 | Windows, VTL0 and VTL1 | runs as usual, with VBS available |
+
+1. The firmware starts `\EFI\THINHV\bootx64.efi`. SEPC allocates memory that survives `ExitBootServices`, enters VMX operation, turns the running firmware into a guest and starts the Windows boot manager.
+2. When Hyper-V executes VMX instructions, SEPC emulates them. For each L2 entry it merges Hyper-V's VMCS with its own and runs Windows on the result.
+3. Exits from Windows are reflected to Hyper-V, except those SEPC must handle itself.
+4. Guest memory is identity-mapped through EPT. SEPC sets no hooks and hides no pages.
+
+### Source layout
+
+| Path | Content |
+|---|---|
+| `hypervisor/src/main.rs` | UEFI entry point, switches, boot manager launch |
+| `hypervisor/src/vmm.rs` | VMX setup, EPT, L1 exits |
+| `hypervisor/src/nested.rs` | nested VMX: instruction emulation, VMCS merge, exit reflection, all cores |
+| `hypervisor/src/vmcs_logic.rs` | which core's copy of a VMCS is current |
+| `hypervisor/src/channel.rs`, `channel_logic.rs` | in-band memory reader |
+| `hypervisor/src/serial.rs`, `journal.rs`, `cmos.rs`, `dbg.rs` | serial output, boot journal, post-mortem data |
+| `tools/memreader.py` | command-line memory reader for Windows |
+| `tools/esp-setup.ps1` | installs the binary and manages its switches |
+
+## Requirements
+
+- An Intel CPU with VT-x and EPT, virtualization enabled in the firmware, and **at most 6 logical processors** (`AP_MAX` in `nested.rs`)
+- 64-bit Windows 11 with Hyper-V enabled (`hypervisorlaunchtype Auto`)
+- Rust stable and Python 3
+- Secure Boot off, or `thinhv.efi` signed with a key enrolled in your firmware
+
+It has only been tested on one machine: Core i5-9400F (6 cores), ASUS Prime Z390-P, Windows 11 build 26200. There is no AMD support.
+
+## Build and install
+
+```powershell
+cd hypervisor
+cargo build --release
+cd ..
+```
+
+From an elevated PowerShell, copy the binary to the EFI system partition, enable all cores and turn on the memory reader:
+
+```powershell
+.\tools\esp-setup.ps1 -Install hypervisor\target\x86_64-unknown-uefi\release\thinhv.efi -AllCores On -Channel On
+```
+
+Then add a firmware boot entry for `\EFI\THINHV\bootx64.efi`, from your firmware setup or a UEFI boot manager. **Keep Windows Boot Manager as the default entry** and pick SEPC by hand from the boot menu. If SEPC freezes, reset the machine and it starts plain Windows again.
+
+`-Status` shows what is installed. `-AllCores Off` and `-Channel Off` revert the switches, which take effect at the next boot. To uninstall, remove the boot entry and delete `\EFI\THINHV`.
+
+SEPC writes `THINHV-*.LOG` files to a writable volume during boot, stores post-mortem data in a few CMOS cells and prints to the serial port.
+
+## Reading memory
+
+From an elevated shell, on Windows booted under SEPC:
+
+```powershell
+python -I tools\memreader.py info
+python -I tools\memreader.py virt 0 0xfffff78000000000 128
+python -I tools\memreader.py walk 0 0xfffff78000000000
+python -I tools\memreader.py phys 0x1000 64
+```
+
+The second command reads `KUSER_SHARED_DATA` at its kernel address. A CR3 of `0` means the address space of the calling process; pass another CR3 to read a different one.
+
+The reader places a request in a locked page and executes `CPUID` with leaf `0x13371337`. SEPC answers only if the page carries the 256-bit key that `-Channel On` generates. The key is stored in `C:\ProgramData\sepc\channel-key.txt`, readable by administrators only. Anyone who has it can read all memory, so keep it private and turn the channel off when you do not need it. The channel cannot write guest memory.
+
+## Status
+
+Measured on the machine above, on the development build this source comes from:
+
+| Measurement | Result |
+|---|---|
+| Boot to desktop, 6 cores | works, with the workaround below |
+| Memory reader round trip | 5.4 µs median, 2.4 ms worst of 1000 |
+| `CPUID` from Windows | 6.6 µs, against 0.42 µs without SEPC |
+| Time spent in SEPC | 4.7 to 7.8% of each core over a 6 s window |
+
+For this release the identifiers and messages were translated to English and the comments removed. It builds, but **this exact build has not been booted yet**.
+
+**Known limits**
+
+- **Freezes during Windows startup.** With 6 cores, 9 of 9 recorded freezes came 22 to 28 seconds after the kernel started. The suspected trigger is the small VM that the Windows container service creates at that point, but the root cause is still open. The workaround is `sc.exe config CmService start= disabled`, which also disables Windows Sandbox and Windows containers. `start= auto` restores it. Avoid WSL, Docker and Hyper-V VMs for now.
+- **It is not stable.** Only one boot with the workaround has been recorded so far.
+- **It is detectable.** Timing checks can notice the extra cost of exits. Hiding is not a goal.
+- **`info` reports `nt_base` and `sk_base` as zero** when running under Hyper-V.
+
+## Credits
+
+The VMX bring-up in `vmm.rs` is adapted from [illusion-rs](https://github.com/memN0ps/illusion-rs) by memN0ps, under the MIT license (see `THIRD-PARTY-NOTICES.txt`). The capture and launch design follows Satoshi Tanda's Hypervisor-101-in-Rust and Hello-VT-rp.
+
+## License
+
+Copyright (c) 2026 evrec. SEPC is free for **noncommercial** use, including research, study and personal projects. **Commercial use requires written permission.** If you publish, present or redistribute SEPC, work based on it or results obtained with it, you must credit "SEPC by evrec" with a link to this repository. The full terms are in [LICENSE.md](LICENSE.md), based on the PolyForm Noncommercial License 1.0.0.
