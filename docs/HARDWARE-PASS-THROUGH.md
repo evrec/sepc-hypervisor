@@ -38,7 +38,7 @@ As a result (**source**):
 
 ## 2. Memory is where it says it is
 
-SEPC's own EPT maps the first 512 GiB one to one, readable, writable and executable, with the memory types taken from the MTRRs ([`build_identity`](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/vmm.rs#L596-L634)):
+SEPC's own EPT maps the first 512 GiB one to one, readable, writable and executable, with the memory types taken from the MTRRs ([`build_identity`](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/vmm.rs#L596-L630)):
 
 ```rust
 let mt = mtrr_type_range(m, pa, 0x20_0000);
@@ -79,7 +79,7 @@ Pass-through is the default, not an absolute. These are the known exceptions (**
 
 | What | What SEPC does | Why |
 |---|---|---|
-| VMX instructions | Emulates them. `VMREAD` and `VMWRITE` work on [a copy of the VMCS in memory](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/nested.rs#L5861-L5918). To run Windows, SEPC [merges that copy with its own settings](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/nested.rs#L6451) and adds a few exits it needs, such as `HLT`. Right after a VTL call, it also [holds back an interrupt-window request](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/nested.rs#L6552-L6563) at two code locations | Hyper-V runs as a guest, so it cannot own VMX root mode |
+| VMX instructions | Emulates them. `VMREAD` and `VMWRITE` work on [a copy of the VMCS in memory](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/nested.rs#L5861-L6017). To run Windows, SEPC [merges that copy with its own settings](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/nested.rs#L6451) and adds a few exits it needs, such as `HLT`. Right after a VTL call, it also [holds back an interrupt-window request](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/nested.rs#L6552-L6563) at two code locations | Hyper-V runs as a guest, so it cannot own VMX root mode |
 | VMX capability MSRs | [Clears the secondary controls](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/vmxdef.rs#L191-L224) it does not support, such as VMCS shadowing, VMFUNC, PML and virtual-interrupt delivery. The other values come from the processor, including a few primary controls that SEPC does not support and Hyper-V does not ask for, such as `RDTSC` exiting | Hyper-V must not turn on a feature that would not work |
 | `IA32_FEATURE_CONTROL` | [Reads as locked, with VMX enabled outside SMX and disabled inside it](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/vmm.rs#L353) | Hyper-V needs VMX to be enabled |
 | `CR4.VMXE` | [Shows the value the guest last wrote](https://github.com/evrec/sepc-hypervisor/blob/d7069f29d6ab7498357c9c8fa82029e9f7d5852b/hypervisor/src/vmm.rs#L2347-L2355) | The real bit is already on, because SEPC uses it |
