@@ -525,7 +525,7 @@ fn write_istr(p: &mut [u8], i: usize, op: u8, d: u8, a: u8, b: u8, imm: u64) {
     }
 }
 
-pub fn autotest() -> u32 {
+pub fn run_self_test() -> u32 {
     let mut f = 0u32;
     let mut text_buf = [b'\n'; 7 + 64 + 1];
     text_buf[..7].copy_from_slice(b"hexkey=");

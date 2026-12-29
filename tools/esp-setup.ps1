@@ -56,7 +56,10 @@ try {
     $dir = Join-Path $EspRoot 'EFI\THINHV'
     $efi = Join-Path $dir 'bootx64.efi'
     $marker = Join-Path $dir 'DEV-CHANNEL.ON'
-    $cores = @('MULTI-CORE.ON', 'MULTI-CORE-ALL.ON') | ForEach-Object { Join-Path $dir $_ }
+    # SINGLE-CORE.ON alone hides every processor but the first. EXPOSE-5.ON lets Windows see
+    # up to 5 more, and only those SEPC has really taken control of.
+    $single = Join-Path $dir 'SINGLE-CORE.ON'
+    $cores = @('MULTI-CORE.ON', 'MULTI-CORE-ALL.ON', 'EXPOSE-5.ON') | ForEach-Object { Join-Path $dir $_ }
 
     if ($Install) {
         $source = (Resolve-Path -LiteralPath $Install).Path
@@ -64,12 +67,17 @@ try {
         if (Test-Path -LiteralPath $efi) { Copy-Item -LiteralPath $efi -Destination "$efi.bak" -Force }
         Copy-Item -LiteralPath $source -Destination $efi -Force
         if ((Get-Sha $source) -ne (Get-Sha $efi)) { throw 'the installed file differs from the source' }
+        if (-not (Test-Path -LiteralPath $single)) { [IO.File]::WriteAllText($single, '') }
     }
     if ($AllCores -eq 'On') {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        $cores | ForEach-Object { [IO.File]::WriteAllText($_, '') }
+        @($single) + $cores | ForEach-Object { [IO.File]::WriteAllText($_, '') }
     }
-    if ($AllCores -eq 'Off') { $cores | Where-Object { Test-Path -LiteralPath $_ } | Remove-Item }
+    if ($AllCores -eq 'Off') {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        [IO.File]::WriteAllText($single, '')
+        $cores | Where-Object { Test-Path -LiteralPath $_ } | Remove-Item
+    }
     if ($Channel -eq 'On') {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         [IO.File]::WriteAllText($marker, "hexkey=$(Save-Key $KeyFile)`r`n")
@@ -83,7 +91,7 @@ try {
         Esp       = $EspRoot
         Installed = Test-Path -LiteralPath $efi
         Sha256    = $sha
-        AllCores  = @($cores | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 2
+        AllCores  = @(@($single) + $cores | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 4
         Channel   = $(if ($on) { 'On' } else { 'Off' })
     }
 }

@@ -801,10 +801,10 @@ unsafe fn ap_trace(p: *mut PerCpu, regs: *mut GuestRegisters, reason: u64, is_fr
 }
 
 const RVA: u64 = 0x21F20C;
-const PROLOGO: u64 = u64::from_le_bytes([0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08, 0x48]);
+const PROLOGUE: u64 = u64::from_le_bytes([0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08, 0x48]);
 const HV_IMG: u64 = 0x415000;
 const RVA2: u64 = 0x21F64C;
-const PROLOGO2: u64 = u64::from_le_bytes([0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x74]);
+const PROLOGUE2: u64 = u64::from_le_bytes([0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x74]);
 
 unsafe fn dump(regs: *mut GuestRegisters, core: *mut PerCpu) {
     let before_val = crate::serial::shout_take();
@@ -1994,8 +1994,8 @@ unsafe fn exit_entry_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
                     let b0 = rip1 & !0x1F_FFFF;
                     let mut choice = 0u64;
                     for b in [b0, b0.wrapping_sub(0x20_0000)] {
-                        if unsafe { read_l2_u64(b.wrapping_add(RVA)) } == Some(PROLOGO)
-                            && unsafe { read_l2_u64(b.wrapping_add(RVA2)) } == Some(PROLOGO2)
+                        if unsafe { read_l2_u64(b.wrapping_add(RVA)) } == Some(PROLOGUE)
+                            && unsafe { read_l2_u64(b.wrapping_add(RVA2)) } == Some(PROLOGUE2)
                         {
                             choice = b;
                             break;
@@ -2015,7 +2015,7 @@ unsafe fn exit_entry_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
                     } else {
                         unsafe { (*core).dr0_state = 3 };
                         crate::ser!("| fatal probe NOT armed: prologue of 0x{:x} not found at 0x{:x} and 0x{:x} (different hvix64?) idx={}\r\n",
-                            PROLOGO, b0.wrapping_add(RVA), b0.wrapping_sub(0x20_0000).wrapping_add(RVA), unsafe { (*core).idx });
+                            PROLOGUE, b0.wrapping_add(RVA), b0.wrapping_sub(0x20_0000).wrapping_add(RVA), unsafe { (*core).idx });
                     }
                 }
                 let now_val = core::arch::x86_64::_rdtsc();
@@ -3516,7 +3516,7 @@ unsafe fn gpa_to_hpa(gpa: u64) -> Option<u64> {
     Some(unsafe { ept_leaf_pa(level_no, e, gpa) })
 }
 
-unsafe fn walk_autotest(gva: u64) {
+unsafe fn walk_run_self_test(gva: u64) {
     let cr3 = unsafe { vmread(G_CR3) } & !0xFFFu64;
     crate::ser!("| walk self-test gva=0x{:x} cr3=0x{:x}\r\n", gva, cr3);
     if cr3 == 0 {
@@ -7183,7 +7183,7 @@ unsafe fn exit_entry2_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
                 TIK1 = read_l2_u64(0xFFFF_F780_0000_0320).unwrap_or(0) & 0xFFFF_FFFF;
                 F1 = true;
             }
-            unsafe { walk_autotest(r69) };
+            unsafe { walk_run_self_test(r69) };
             let q1 = unsafe { read_l2_u64(r69 & !7) }.unwrap_or(0);
             let q2 = unsafe { read_l2_u64((r69 & !7) + 8) }.unwrap_or(0);
             crate::ser!("| bytes at RIP (gva 0x{:x}): 0x{:016x} 0x{:016x}\r\n", r69, q1, q2);
@@ -8739,7 +8739,7 @@ pub unsafe fn selftest(bs: &BootServices, n: *mut Nested) -> bool {
         {
             let mut s = alloc::string::String::from("gate msrs read:");
             let mut seen = 0u32;
-            let mut alcuno = true;
+            let mut any_one = true;
             if !n.is_null() {
                 let jj = unsafe { (*n).journal };
                 let tot = unsafe { crate::journal::entries(jj) } as usize;
@@ -8753,7 +8753,7 @@ pub unsafe fn selftest(bs: &BootServices, n: *mut Nested) -> bool {
                                 if seen & bit == 0 {
                                     seen |= bit;
                                     s.push_str(&alloc::format!(" {:03X}", idx));
-                                    alcuno = false;
+                                    any_one = false;
                                 }
                             }
                         }
@@ -8761,7 +8761,7 @@ pub unsafe fn selftest(bs: &BootServices, n: *mut Nested) -> bool {
                     k += 1;
                 }
             }
-            if alcuno {
+            if any_one {
                 s.push_str(" none");
             }
             s.push_str("\r\n");
@@ -8931,7 +8931,7 @@ pub unsafe fn selftest(bs: &BootServices, n: *mut Nested) -> bool {
             let odd = unsafe { (*pt).seq[3] } & 1 == 1;
             let r_open = unsafe { copy_coherent(pt, 3, 0x5000, 7, dst.as_mut_ptr(), 4) };
             seq_close(pt, 3);
-            let pari = unsafe { (*pt).seq[3] } == 2;
+            let is_even = unsafe { (*pt).seq[3] } == 2;
             let r_ok = unsafe { copy_coherent(pt, 3, 0x5000, 7, dst.as_mut_ptr(), 4) };
             let copied = dst == src;
             let r_gpa = unsafe { copy_coherent(pt, 3, 0x6000, 7, dst.as_mut_ptr(), 4) };
@@ -8941,10 +8941,10 @@ pub unsafe fn selftest(bs: &BootServices, n: *mut Nested) -> bool {
             let pr2 = lost_find(0x7000);
             txt.push_str(&alloc::format!(
                 "seqlock: odd={} r_open={} even={} r_ok={} copied={} r_gpa={} r_ver={} lost={:?} again={:?}\r\n",
-                odd, r_open, pari, r_ok, copied, r_gpa, r_ver, pr, pr2));
+                odd, r_open, is_even, r_ok, copied, r_gpa, r_ver, pr, pr2));
             r.check("seqlock: seq_open makes the generation odd", odd);
             r.check("seqlock: a coherent copy on an odd generation returns 1", r_open == 1);
-            r.check("seqlock: seq_close goes back to even, two ahead", pari);
+            r.check("seqlock: seq_close goes back to even, two ahead", is_even);
             r.check("seqlock: a coherent copy on a stable entry copies and returns 0", r_ok == 0 && copied);
             r.check("seqlock: a coherent copy with a different gpa returns 2", r_gpa == 2);
             r.check("seqlock: a coherent copy with a different version returns 2", r_ver == 2);
@@ -9006,7 +9006,7 @@ pub unsafe fn selftest(bs: &BootServices, n: *mut Nested) -> bool {
         let ring_ok = crate::serial::test_ring();
         txt.push_str(&alloc::format!("tx: transmit ring: {}\r\n", if ring_ok { "yes" } else { "NO" }));
         r.check("tx: transmit ring (15 bytes of 16, index wrap, order, remove)", ring_ok);
-        let (channel_ok, channel_bitmap) = channel::autotest_n1();
+        let (channel_ok, channel_bitmap) = channel::run_self_test_n1();
         txt.push_str(&alloc::format!("channel: in-band channel logic: self-test 0x{:x} ({})\r\n", channel_bitmap, if channel_ok { "yes" } else { "NO" }));
         r.check("channel: in-band channel logic (marker, key, interpreter, request)", channel_ok);
     }

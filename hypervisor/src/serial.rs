@@ -348,7 +348,7 @@ impl<const N: usize> Ring<N> {
         true
     }
 
-    pub fn guarda(&self, out: &mut [u8]) -> usize {
+    pub fn look_at(&self, out: &mut [u8]) -> usize {
         let c = self.tail.load(Ordering::Relaxed);
         let t = self.head_pos.load(Ordering::Acquire);
         let b = self.buf.get() as *const u8;
@@ -415,7 +415,7 @@ fn send(wait: bool, bsp: bool) -> usize {
         }
     }
     let mut v = [0u8; TX_FIFO];
-    let k = TX.guarda(&mut v);
+    let k = TX.look_at(&mut v);
     if k == 0 {
         return 0;
     }
@@ -591,13 +591,13 @@ pub fn test_ring() -> bool {
     let mut v = [0u8; 16];
     let seq: [u8; 10] = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
     let mut ok = r.put_value(&[1u8; 15]) && !r.put_value(&[2]) && r.in_tail() == 15;
-    ok = ok && r.guarda(&mut v[..10]) == 10 && v[..10] == [1u8; 10];
+    ok = ok && r.look_at(&mut v[..10]) == 10 && v[..10] == [1u8; 10];
     r.remove(10);
     ok = ok && r.in_tail() == 5 && r.put_value(&seq) && !r.put_value(&[0]);
-    let k = r.guarda(&mut v);
+    let k = r.look_at(&mut v);
     ok = ok && k == 15 && v[..5] == [1u8; 5] && v[5..15] == seq;
     r.remove(15);
-    ok && r.in_tail() == 0 && r.guarda(&mut v) == 0
+    ok && r.in_tail() == 0 && r.look_at(&mut v) == 0
 }
 
 fn scratch_ok(p: u16) -> bool {

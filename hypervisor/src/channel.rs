@@ -608,7 +608,7 @@ pub unsafe fn serve(n: *mut Nested, regs: *mut GuestRegisters) -> bool {
     true
 }
 
-pub fn autotest_n1() -> (bool, u32) {
-    let bit = cl::autotest();
+pub fn run_self_test_n1() -> (bool, u32) {
+    let bit = cl::run_self_test();
     (bit == 0, bit)
 }

@@ -113,7 +113,7 @@ fn count_exposed(bs: &BootServices) -> u32 {
     0
 }
 
-unsafe fn patcha_madt(p: *mut u8, exposed: u32, ok: &[(u32, u32)]) -> (u32, u32) {
+unsafe fn patch_madt(p: *mut u8, exposed: u32, ok: &[(u32, u32)]) -> (u32, u32) {
     let len = u32::from_le_bytes(*(p.add(4) as *const [u8; 4])) as usize;
     if !(44..=0x10000).contains(&len) {
         return (0, 0);
@@ -271,7 +271,7 @@ unsafe fn hide_ap(st: &SystemTable<Boot>, exposed: u32, ok: &[(u32, u32)]) -> (u
                     continue;
                 }
                 tables += 1;
-                let (n, e) = patcha_madt(pp, exposed.saturating_sub(exposed_done), ok);
+                let (n, e) = patch_madt(pp, exposed.saturating_sub(exposed_done), ok);
                 hidden += n;
                 exposed_done += e;
             }
