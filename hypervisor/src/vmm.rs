@@ -498,8 +498,27 @@ fn capture_fb(bs: &BootServices, jr: *mut crate::journal::Journal) -> crate::nes
     out
 }
 
+/// A VMX capability MSR (0x480 to 0x491). These never change, so with `lean-exits` each is read once:
+/// entering L2 needs about fifteen of them.
+pub(crate) fn vmx_cap(msr: u32) -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static READ: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+    let place = READ.get(msr.wrapping_sub(CAP_MSR_MIN) as usize);
+    let (true, Some(place)) = (crate::nested::LEAN, place) else {
+        return rdmsr(msr);
+    };
+    match place.load(Relaxed) {
+        0 => {
+            let v = rdmsr(msr);
+            place.store(v, Relaxed);
+            v
+        }
+        v => v,
+    }
+}
+
 pub(crate) fn adjust_ctl(requested: u64, which: u8) -> u64 {
-    let basic = rdmsr(IA32_VMX_BASIC);
+    let basic = vmx_cap(IA32_VMX_BASIC);
     let have_true = basic & (1 << 55) != 0;
     let msr = match (which, have_true) {
         (0, true) => IA32_VMX_TRUE_PINBASED_CTLS,
@@ -512,7 +531,7 @@ pub(crate) fn adjust_ctl(requested: u64, which: u8) -> u64 {
         (4, false) => IA32_VMX_ENTRY_CTLS,
         _ => IA32_VMX_PROCBASED_CTLS2,
     };
-    let cap = rdmsr(msr);
+    let cap = vmx_cap(msr);
     let allowed0 = cap as u32;
     let allowed1 = (cap >> 32) as u32;
     (((requested as u32) | allowed0) & allowed1) as u64
@@ -2357,8 +2376,8 @@ fn setup_vmcs(regs: &GuestRegisters, ctx: SetupCtx) -> Result<(), u32> {
 }
 
 pub(crate) fn cr0_f0_fixed() -> u64 {
-    rdmsr(IA32_VMX_CR0_FIXED0) | !rdmsr(IA32_VMX_CR0_FIXED1)
+    vmx_cap(IA32_VMX_CR0_FIXED0) | !vmx_cap(IA32_VMX_CR0_FIXED1)
 }
 pub(crate) fn cr4_f0_fixed() -> u64 {
-    rdmsr(IA32_VMX_CR4_FIXED0) | !rdmsr(IA32_VMX_CR4_FIXED1)
+    vmx_cap(IA32_VMX_CR4_FIXED0) | !vmx_cap(IA32_VMX_CR4_FIXED1)
 }

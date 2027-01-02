@@ -106,6 +106,15 @@ class Channel:
         end = 0x190 + 240 * cores
         if len(d) >= end + 8 + 32 * cores and struct.unpack_from('<Q', d, end)[0]:
             r['cpuid_direct'] = [struct.unpack_from('<4Q', d, end + 8 + 32 * i) for i in range(cores)]
+        end += 8 + 32 * cores
+        if len(d) >= end + 8 + 16 * cores:
+            flags, = struct.unpack_from('<Q', d, end)
+            r['lean_exits'] = 'on' if flags & 1 else 'not built in'
+            r['vmcs_shadowing'] = ('not built in' if not flags & 2 else 'not supported by this CPU' if not flags & 4
+                                   else 'in use' if flags & 8 else 'ready, not used yet')
+            r['vmcs_access'] = [struct.unpack_from('<2Q', d, end + 8 + 16 * i) for i in range(cores)]
+            rows = struct.iter_unpack('<II', d[end + 8 + 16 * cores:end + 8 + 16 * cores + 128])
+            r['vmcs_fields'] = [(f, n) for f, n in rows if n]
         return r
 
     def walk(self, cr3, va):
@@ -162,12 +171,16 @@ def main():
         if a.cmd == 'info':
             r = c.info()
             for k, v in r.items():
-                if k not in ('cores', 'cpuid_direct'):
+                if k not in ('cores', 'cpuid_direct', 'vmcs_access', 'vmcs_fields'):
                     print(f'{k:15} {v if isinstance(v, str) or k in ("tsc_hz", "served_by_core") else hex(v)}')
             for i, active, l1, l2, reflected in r['cores']:
                 print(f'core {i}: active={active} l1_exits={l1} l2_exits={l2} reflected={reflected}')
             for i, (hits, learned, rechecks, banned) in enumerate(r.get('cpuid_direct', ())):
-                print(f'core {i}: cpuid_direct={hits} learned={learned} rechecked={rechecks} given_back={banned:#x}')
+                print(f'core {i}: cpuid_direct={hits} read_from_hyper_v={learned} compared={rechecks} given_back={banned:#x}')
+            for i, (reads, writes) in enumerate(r.get('vmcs_access', ())):
+                print(f'core {i}: vmread_exits={reads} vmwrite_exits={writes}')
+            if r.get('vmcs_fields'):
+                print('fields that still exit: ' + ', '.join(f'{f:#x}={n}' for f, n in r['vmcs_fields']))
         elif a.cmd == 'phys':
             dump(a.pa, c.phys(a.pa, a.length))
         elif a.cmd == 'virt':

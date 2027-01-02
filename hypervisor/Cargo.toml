@@ -13,6 +13,16 @@ log = "0.4"
 [features]
 # Answer some CPUID leaves from Windows in SEPC, without entering Hyper-V. Not yet tested on hardware.
 cpuid-fastpath = []
+# Test builds only: now and then compare those answers with Hyper-V's.
+cpuid-check = []
+# Skip the diagnostics on the most frequent exits and write only the VMCS fields that changed.
+lean-exits = []
+# Let Hyper-V read and write its most used VMCS fields without an exit, if the CPU can. Otherwise no effect.
+vmcs-shadowing = []
+# What makes exits cheaper, together.
+fast = ["cpuid-fastpath", "lean-exits", "vmcs-shadowing"]
+# At boot, run thousands of exits through a small L1 and L2 of our own, check them and time them.
+exit-test = []
 # At boot, show each PCR next to the value its event log accounts for. Reads only; waits 10 seconds.
 pcr-report = []
 

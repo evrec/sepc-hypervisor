@@ -3,6 +3,8 @@ use crate::channel_logic as cl;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_INT: usize = 128;
+/// How many fields `info` lists among those that still exit.
+const MOST_LEFT: usize = 16;
 
 #[repr(C)]
 struct Config {
@@ -327,7 +329,25 @@ unsafe fn block_info(n: *mut Nested, cr3: u64, out: &mut [u8]) -> u32 {
             cl::put_u64(out, end + 8 + 32 * i + 8 * j, a.load(RLX));
         }
     }
-    (end + 8 + 32 * (AP_MAX + 1)) as u32
+    // Then what is built in and in use (bit 0 lean exits, 1 shadowing, 2 shadowing supported by the CPU,
+    // 3 shadowing used), VMREAD and VMWRITE exits of each core, and the fields that still cause most.
+    let end = end + 8 + 32 * (AP_MAX + 1);
+    cl::put_u64(out, end, super::LEAN as u64 | (super::SHADOWING as u64) << 1 | shadow::state() << 2);
+    for i in 0..=AP_MAX {
+        let ctx = if base.is_null() { ptr::null_mut() } else { unsafe { ptr::read_volatile(ptr::addr_of!((*base.add(i)).ctx)) } };
+        if !ctx.is_null() {
+            cl::put_u64(out, end + 8 + 16 * i, unsafe { ptr::read_volatile(ptr::addr_of!((*ctx).stats[S_VMREAD])) });
+            cl::put_u64(out, end + 16 + 16 * i, unsafe { ptr::read_volatile(ptr::addr_of!((*ctx).stats[S_VMWRITE])) });
+        }
+    }
+    let end = end + 8 + 16 * (AP_MAX + 1);
+    let mut most = [(0u32, 0u32); MOST_LEFT];
+    shadow::most_left(&mut most);
+    for (i, (field, exits)) in most.into_iter().enumerate() {
+        cl::put_u32(out, end + 8 * i, field);
+        cl::put_u32(out, end + 4 + 8 * i, exits);
+    }
+    (end + 8 * MOST_LEFT) as u32
 }
 
 unsafe fn block_cr3(n: *mut Nested, out: &mut [u8]) -> u32 {

@@ -27,6 +27,22 @@ macro_rules! shout {
     }};
 }
 
+#[path = "shadow.rs"]
+pub(crate) mod shadow;
+#[cfg(feature = "exit-test")]
+#[path = "exit_test.rs"]
+mod exit_test;
+
+/// `lean-exits`: the exits that every L2 -> L1 -> L2 trip goes through skip the diagnostics, and only
+/// the VMCS fields that changed are written.
+pub(crate) const LEAN: bool = cfg!(feature = "lean-exits");
+/// The first L2 exits of each core keep the full path, with its journal and its checks.
+const LEAN_AFTER: u64 = if cfg!(feature = "exit-test") { 64 } else { 4096 };
+/// One L1 exit in this many keeps the full path: watchdog, liveness, serial console.
+const FULL_EVERY: u64 = 1024;
+/// `vmcs-shadowing`: L1 reads and writes the most used fields of its VMCS without an exit.
+const SHADOWING: bool = cfg!(feature = "vmcs-shadowing");
+
 const FIELDS: usize = 0x8000;
 const MAX_VMCS: usize = 16;
 
@@ -1872,7 +1888,37 @@ pub unsafe fn watchdog_dump() -> alloc::string::String {
 
 pub(crate) const BUILD_LABEL: &str = "sepc-2026-12-29";
 
+/// The L1 exits that Hyper-V causes on every trip, without the diagnostics around them. None if this
+/// exit takes the full path. L1 is in VMX root and in 64-bit mode at all of them, so there is no mode
+/// change for `ap_fix_mode` to follow.
+unsafe fn lean_l1(n: &mut Nested, regs: *mut GuestRegisters) -> Option<u64> {
+    if n.stats2[S2_EXITS] < LEAN_AFTER || n.stats[S_EXITS] % FULL_EVERY == 0 {
+        return None;
+    }
+    let reason = unsafe { vmread(F_EXIT_REASON) } as u32;
+    if !matches!(reason, EXIT_VMREAD | EXIT_VMWRITE | EXIT_VMPTRLD | EXIT_INVEPT | EXIT_INVVPID | EXIT_VMRESUME) {
+        return None;
+    }
+    n.nrefl = 0;
+    n.stats[S_EXITS] += 1;
+    unsafe {
+        match reason {
+            EXIT_VMREAD => vmread_op(n, regs),
+            EXIT_VMWRITE => vmwrite_op(n, regs),
+            EXIT_VMPTRLD => vmptrld_op(n, regs),
+            EXIT_VMRESUME => return Some(l1_enters_l2(n, regs, reason)),
+            _ => inv_op(n, regs, reason),
+        }
+    }
+    Some(0)
+}
+
 pub unsafe extern "sysv64" fn exit_entry(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
+    if LEAN && !n.is_null() && !regs.is_null() {
+        if let Some(r) = unsafe { lean_l1(&mut *n, regs) } {
+            return r;
+        }
+    }
     let p = unsafe { pc(n) };
     let (_, before_val) = unsafe { enters(p, false) };
     if !n.is_null() {
@@ -2182,119 +2228,7 @@ unsafe fn exit_entry_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
             EXIT_INVEPT | EXIT_INVVPID => inv_op(n, regs, reason),
             EXIT_RDMSR => msr_read(n, regs),
             EXIT_WRMSR => msr_write(n, regs),
-            EXIT_VMLAUNCH | EXIT_VMRESUME => {
-                n.stats[S_VMLAUNCH] += 1;
-                if crate::serial::present() && unsafe { !SILENCE_L2 } && unsafe { VML < 20 } { unsafe { VML += 1 }; crate::ser!("| nested: vm-launch reason={} cur={} l2_launched={}\r\n", reason, n.cur, n.l2_launched as u8); }
-                if shadow_cur_gpa(n).is_none() {
-                    fail_invalid(n);
-                    return 0;
-                }
-                let launched = tab(n).vmcs[n.cur as usize].launched;
-                if reason == EXIT_VMLAUNCH && launched {
-                    rejection_launch(n, reason, ERR_VMLAUNCH_NONCLEAR);
-                    fail_valid(n, ERR_VMLAUNCH_NONCLEAR);
-                    return 0;
-                }
-                if reason == EXIT_VMRESUME && !launched {
-                    rejection_launch(n, reason, ERR_VMRESUME_NONLAUNCHED);
-                    fail_valid(n, ERR_VMRESUME_NONLAUNCHED);
-                    return 0;
-                }
-
-                let p159 = pc(n as *mut Nested);
-                if !p159.is_null() && (*p159).pending_init[0] != 0 {
-                    if let Some(s9) = shadow_of(n, n.cur) {
-                        let ei = shadow_get(s9, C_ENTRY_INTR_INFO);
-                        if ei & (1 << 31) != 0 {
-                            (*p159).pending_init[4] = (*p159).pending_init[4].wrapping_add(1);
-                            shout!("| INIT pending on core{} deferred: L1 injects an event (entry_intr_info=0x{:x}), entering L2 and retrying at the next entry; deferrals={}\r\n",
-                                n.pc_idx, ei, (*p159).pending_init[4]);
-                        } else if vmptrld(n.vmcs01) {
-                            for &enc in &[
-                                F_EXIT_QUAL, F_EXIT_INTR_INFO, F_EXIT_INTR_ERR, F_IDT_VECT_INFO, F_IDT_VECT_ERR,
-                                F_EXIT_INSTR_LEN, F_EXIT_INSTR_INFO, F_GUEST_LINEAR, F_GUEST_PHYS,
-                            ] {
-                                ptr::write_volatile(s9.add(enc as usize), 0);
-                            }
-                            ptr::write_volatile(s9.add(F_EXIT_REASON as usize), 3);
-                            tab(n).vmcs[n.cur as usize].launched = true;
-                            tab(n).vmcs[n.cur as usize].dirty = true;
-                            (*p159).pending_init[0] = 0;
-                            (*p159).pending_init[2] = (*p159).pending_init[2].wrapping_add(1);
-                            let rip_l2 = shadow_get(s9, G_RIP);
-                            reflect(n, s9);
-                            n.stats2[S2_REFL] += 1;
-                            shout!("| INIT delivered to L1 on core{}: {} of VMCS slot {} turned into VM exit 3 before the first L2 instruction (L2 rip 0x{:x}), L1 resumes at its HOST_RIP; delivered={} blocked={}\r\n",
-                                n.pc_idx, if reason == EXIT_VMLAUNCH { "VMLAUNCH" } else { "VMRESUME" }, n.cur, rip_l2,
-                                (*p159).pending_init[2], (*p159).pending_init[1]);
-                            return 3;
-                        }
-                    }
-                }
-
-                let action: u64 = if n.l2_launched { 2 } else { 1 };
-                n.l2_entry = action as u32;
-                if n.armed {
-                    unsafe {
-                        if SAMPLE_LAST == 0 {
-                            SAMPLE_LAST = core::arch::x86_64::_rdtsc();
-                        }
-                    }
-                }
-                if !merge(n) {
-                    let _ = vmptrld(n.vmcs01);
-                    shout!("| nested: MERGE FAILED bad={} first=0x{:x} core{} cur={}\r\n", n.merge_bad, n.merge_first, n.pc_idx, n.cur);
-                    n.l1_fail = 0xE000 | (n.merge_bad & 0xFFF);
-                    fail_valid(n, ERR_MERGE_FAILED);
-                    advance_l1_rip(n);
-                    unsafe { fb_flag(n, FBF_MERGE_FAIL) };
-                    if n.armed {
-                        unsafe { fail_fast(n, crate::cmos::EV_MERGE, n.merge_bad as u16) }
-                    }
-                    return 3;
-                }
-                if crate::cpuid_fast::ON {
-                    unsafe { cpuid_learn(n, regs) };
-                }
-                unsafe { launch_launch(n, reason) };
-                if crate::serial::present() && (unsafe { !SILENCE_L2 } || n.merge_bad != 0) && unsafe { MRG < 20 } { unsafe { MRG += 1 }; crate::ser!("| nested: merge ok={} bad={}\r\n", n.merge_ok, n.merge_bad); }
-                if !vmptrld(n.vmcs01) {
-                    n.stats2[S2_NOVMCS01] += 1;
-                    n.l1_fail = 0xE100;
-                    fail_valid(n, ERR_MERGE_FAILED);
-                    return 0;
-                }
-                n.l2_launched = true;
-                tab(n).vmcs[n.cur as usize].launched = true;
-                tab(n).vmcs[n.cur as usize].dirty = true;
-                unsafe { l2guard_entry(n) };
-                unsafe {
-                    crate::journal::count(n.journal, crate::journal::CAT_MERGE);
-                    if n.merge_n == 1 {
-                        crate::journal::push(
-                            n.journal,
-                            crate::journal::code::ENG_MERGE,
-                            (n.merge_ok & 0xFFFF) | ((n.merge_bad & 0xFFFF) << 32),
-                        );
-                        crate::journal::push(n.journal, crate::journal::code::ENG_ENTRY, action);
-                        crate::journal::count(n.journal, crate::journal::CAT_ENTRY);
-                    }
-                }
-                unsafe { xmm_capture1(n) };
-                unsafe { fb_flag(n, FBF_ENTERED_L2) };
-                if crate::serial::present() && unsafe { !SILENCE_L2 } && unsafe { ENT < 20 } { unsafe { ENT += 1 };
-                    crate::ser!("| nested: ENTRY action={} vmcs02=", n.l2_entry);
-                    crate::serial::hex16(n.vmcs02);
-                    crate::serial::put_str("\r\n");
-                }
-                let flags = unsafe {
-                    let f: extern "sysv64" fn(*const GuestRegisters, *mut Nested, u64) -> u64 =
-                        core::mem::transmute(n.enter_l2 as usize);
-                    f(regs, n, 2 - action)
-                };
-                entry_failed(n, flags);
-                return 3;
-            }
+            EXIT_VMLAUNCH | EXIT_VMRESUME => return l1_enters_l2(n, regs, reason),
             EXIT_VMFUNC => {
                 n.stats[S_VMFUNC] += 1;
                 unsafe {
@@ -2340,6 +2274,138 @@ unsafe fn exit_entry_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
         }
     }
     0
+}
+
+/// VMLAUNCH or VMRESUME from L1. If L2 starts, this does not return.
+unsafe fn l1_enters_l2(n: &mut Nested, regs: *mut GuestRegisters, reason: u32) -> u64 {
+    unsafe {
+        n.stats[S_VMLAUNCH] += 1;
+        if crate::serial::present() && unsafe { !SILENCE_L2 } && unsafe { VML < 20 } { unsafe { VML += 1 }; crate::ser!("| nested: vm-launch reason={} cur={} l2_launched={}\r\n", reason, n.cur, n.l2_launched as u8); }
+        if shadow_cur_gpa(n).is_none() {
+            fail_invalid(n);
+            return 0;
+        }
+        let launched = tab(n).vmcs[n.cur as usize].launched;
+        if reason == EXIT_VMLAUNCH && launched {
+            rejection_launch(n, reason, ERR_VMLAUNCH_NONCLEAR);
+            fail_valid(n, ERR_VMLAUNCH_NONCLEAR);
+            return 0;
+        }
+        if reason == EXIT_VMRESUME && !launched {
+            rejection_launch(n, reason, ERR_VMRESUME_NONLAUNCHED);
+            fail_valid(n, ERR_VMRESUME_NONLAUNCHED);
+            return 0;
+        }
+
+        let p159 = pc(n as *mut Nested);
+        if !p159.is_null() && (*p159).pending_init[0] != 0 {
+            if SHADOWING {
+                shadow::pull_to_l1(n);
+            }
+            if let Some(s9) = shadow_of(n, n.cur) {
+                let ei = shadow_get(s9, C_ENTRY_INTR_INFO);
+                if ei & (1 << 31) != 0 {
+                    (*p159).pending_init[4] = (*p159).pending_init[4].wrapping_add(1);
+                    shout!("| INIT pending on core{} deferred: L1 injects an event (entry_intr_info=0x{:x}), entering L2 and retrying at the next entry; deferrals={}\r\n",
+                        n.pc_idx, ei, (*p159).pending_init[4]);
+                } else if vmptrld(n.vmcs01) {
+                    for &enc in &[
+                        F_EXIT_QUAL, F_EXIT_INTR_INFO, F_EXIT_INTR_ERR, F_IDT_VECT_INFO, F_IDT_VECT_ERR,
+                        F_EXIT_INSTR_LEN, F_EXIT_INSTR_INFO, F_GUEST_LINEAR, F_GUEST_PHYS,
+                    ] {
+                        ptr::write_volatile(s9.add(enc as usize), 0);
+                    }
+                    ptr::write_volatile(s9.add(F_EXIT_REASON as usize), 3);
+                    tab(n).vmcs[n.cur as usize].launched = true;
+                    tab(n).vmcs[n.cur as usize].dirty = true;
+                    (*p159).pending_init[0] = 0;
+                    (*p159).pending_init[2] = (*p159).pending_init[2].wrapping_add(1);
+                    let rip_l2 = shadow_get(s9, G_RIP);
+                    if SHADOWING {
+                        shadow::push(n);
+                        let _ = vmptrld(n.vmcs01);
+                    }
+                    reflect(n, s9);
+                    n.stats2[S2_REFL] += 1;
+                    shout!("| INIT delivered to L1 on core{}: {} of VMCS slot {} turned into VM exit 3 before the first L2 instruction (L2 rip 0x{:x}), L1 resumes at its HOST_RIP; delivered={} blocked={}\r\n",
+                        n.pc_idx, if reason == EXIT_VMLAUNCH { "VMLAUNCH" } else { "VMRESUME" }, n.cur, rip_l2,
+                        (*p159).pending_init[2], (*p159).pending_init[1]);
+                    return 3;
+                }
+            }
+        }
+
+        if SHADOWING {
+            shadow::pull(n);
+        }
+        let action: u64 = if n.l2_launched { 2 } else { 1 };
+        n.l2_entry = action as u32;
+        if n.armed {
+            unsafe {
+                if SAMPLE_LAST == 0 {
+                    SAMPLE_LAST = core::arch::x86_64::_rdtsc();
+                }
+            }
+        }
+        if !merge(n) {
+            let _ = vmptrld(n.vmcs01);
+            shout!("| nested: MERGE FAILED bad={} first=0x{:x} core{} cur={}\r\n", n.merge_bad, n.merge_first, n.pc_idx, n.cur);
+            n.l1_fail = 0xE000 | (n.merge_bad & 0xFFF);
+            fail_valid(n, ERR_MERGE_FAILED);
+            advance_l1_rip(n);
+            unsafe { fb_flag(n, FBF_MERGE_FAIL) };
+            if n.armed {
+                unsafe { fail_fast(n, crate::cmos::EV_MERGE, n.merge_bad as u16) }
+            }
+            return 3;
+        }
+        if crate::cpuid_fast::ON {
+            unsafe { cpuid_learn(n, regs) };
+        }
+        if !LEAN || reason == EXIT_VMLAUNCH {
+            launch_launch(n, reason);
+        }
+        if crate::serial::present() && (unsafe { !SILENCE_L2 } || n.merge_bad != 0) && unsafe { MRG < 20 } { unsafe { MRG += 1 }; crate::ser!("| nested: merge ok={} bad={}\r\n", n.merge_ok, n.merge_bad); }
+        // `enter_l2` loads vmcs02, which is already current here.
+        if !LEAN && !vmptrld(n.vmcs01) {
+            n.stats2[S2_NOVMCS01] += 1;
+            n.l1_fail = 0xE100;
+            fail_valid(n, ERR_MERGE_FAILED);
+            return 0;
+        }
+        n.l2_launched = true;
+        tab(n).vmcs[n.cur as usize].launched = true;
+        tab(n).vmcs[n.cur as usize].dirty = true;
+        if !LEAN {
+            l2guard_entry(n);
+        }
+        unsafe {
+            crate::journal::count(n.journal, crate::journal::CAT_MERGE);
+            if n.merge_n == 1 {
+                crate::journal::push(
+                    n.journal,
+                    crate::journal::code::ENG_MERGE,
+                    (n.merge_ok & 0xFFFF) | ((n.merge_bad & 0xFFFF) << 32),
+                );
+                crate::journal::push(n.journal, crate::journal::code::ENG_ENTRY, action);
+                crate::journal::count(n.journal, crate::journal::CAT_ENTRY);
+            }
+        }
+        unsafe { xmm_capture1(n) };
+        unsafe { fb_flag(n, FBF_ENTERED_L2) };
+        if crate::serial::present() && unsafe { !SILENCE_L2 } && unsafe { ENT < 20 } { unsafe { ENT += 1 };
+            crate::ser!("| nested: ENTRY action={} vmcs02=", n.l2_entry);
+            crate::serial::hex16(n.vmcs02);
+            crate::serial::put_str("\r\n");
+        }
+        let flags = unsafe {
+            let f: extern "sysv64" fn(*const GuestRegisters, *mut Nested, u64) -> u64 =
+                core::mem::transmute(n.enter_l2 as usize);
+            f(regs, n, 2 - action)
+        };
+        entry_failed(n, flags);
+        return 3;
+    }
 }
 
 unsafe fn ram_top_measured(bs: &BootServices) -> u64 {
@@ -2495,6 +2561,10 @@ pub unsafe fn init(bs: &BootServices, env: HostEnv) -> *mut Nested {
                 (*pool).apic_id[1] = 1;
             }
         }
+    }
+
+    if SHADOWING {
+        unsafe { shadow::prepare(bs, rev) };
     }
 
     let vmcs02 = match bs.allocate_pages(AllocateType::AnyPages, MemoryType::RUNTIME_SERVICES_DATA, 1) {
@@ -5163,6 +5233,9 @@ unsafe fn vmxon_op(n: &mut Nested, regs: *mut GuestRegisters) {
 }
 
 unsafe fn vmxoff_op(n: &mut Nested, _regs: *mut GuestRegisters) {
+    if SHADOWING {
+        unsafe { shadow::detach(n) };
+    }
     if crate::cpuid_fast::ON {
         crate::cpuid_fast::SHARED.forget_roots();
     }
@@ -5667,11 +5740,14 @@ unsafe fn vmcs_take(n: &Nested, gpa: u64, mine: Option<vl::State>, dst: *mut u64
 }
 
 unsafe fn vmptrld_op(n: &mut Nested, regs: *mut GuestRegisters) {
+    if SHADOWING {
+        unsafe { shadow::pull_to_l1(n) };
+    }
     let gpa = match unsafe { operand_pointer(n, regs) } {
         Some(g) => g,
         None => return unsafe { fail_invalid(n) },
     };
-    if crate::serial::present() && unsafe { seen_new(key(7, gpa, 0, 0)) } {
+    if !LEAN && crate::serial::present() && unsafe { seen_new(key(7, gpa, 0, 0)) } {
         crate::ser!("| hv: VMPTRLD gpa=0x{:x} (first time)\r\n", gpa);
     }
     if gpa & 0xFFF != 0 {
@@ -5764,7 +5840,7 @@ unsafe fn vmptrld_op(n: &mut Nested, regs: *mut GuestRegisters) {
             i
         }
     };
-    if crate::serial::present() && n.cur != idx as i32 {
+    if !LEAN && crate::serial::present() && n.cur != idx as i32 {
         unsafe { CHANGES_VMCS += 1 };
         if unsafe { seen_new(key(8, gpa, n.cur as u64, idx as u64)) } {
             crate::ser!("| hv: VMPTRLD gpa=0x{:x} -> slot {} (was {}) changes={}\r\n", gpa, idx, n.cur, unsafe { CHANGES_VMCS });
@@ -5773,8 +5849,13 @@ unsafe fn vmptrld_op(n: &mut Nested, regs: *mut GuestRegisters) {
         }
     }
     n.cur = idx as i32;
-    unsafe { occupancy_update(n, false) };
-    unsafe { launch_vmptrld(n, gpa, idx, launch_via) };
+    if !LEAN {
+        unsafe { occupancy_update(n, false) };
+        unsafe { launch_vmptrld(n, gpa, idx, launch_via) };
+    }
+    if SHADOWING {
+        unsafe { shadow::attach(n) };
+    }
     unsafe { ok_flags() };
 }
 
@@ -5807,6 +5888,9 @@ fn shadow_cur_gpa(n: &Nested) -> Option<u64> {
 }
 
 unsafe fn vmclear_op(n: &mut Nested, regs: *mut GuestRegisters) {
+    if SHADOWING {
+        unsafe { shadow::pull_to_l1(n) };
+    }
     if crate::cpuid_fast::ON {
         crate::cpuid_fast::SHARED.forget();
     }
@@ -5860,6 +5944,9 @@ unsafe fn vmclear_op(n: &mut Nested, regs: *mut GuestRegisters) {
         vmcs_put(n, i, v);
         if n.cur == i as i32 {
             n.cur = NO_CUR;
+            if SHADOWING {
+                unsafe { shadow::detach(n) };
+            }
         }
         unsafe { occupancy_update(n, false) };
     }
@@ -5885,8 +5972,11 @@ unsafe fn vmread_op(n: &mut Nested, regs: *mut GuestRegisters) {
         Some(p) => shadow_get(p, enc),
         None => return unsafe { fail_valid(n, ERR_UNSUPPORTED_FIELD) },
     };
+    if SHADOWING {
+        shadow::count(n, enc);
+    }
     unsafe {
-        if crate::serial::present() {
+        if !LEAN && crate::serial::present() {
             let rip1 = vmread(G_RIP);
             if seen_new(key(4, enc as u64, val, rip1)) {
                 crate::ser!("| hv: VMREAD enc=0x{:x} val=0x{:x} rip=0x{:x}\r\n", enc, val, rip1);
@@ -5959,8 +6049,11 @@ unsafe fn vmwrite_op(n: &mut Nested, regs: *mut GuestRegisters) {
     if enc == 0x6802 {
         unsafe { note_cr3(n, val) };
     }
+    if SHADOWING {
+        shadow::count(n, enc);
+    }
     unsafe {
-        if crate::serial::present() {
+        if !LEAN && crate::serial::present() {
             let rip1 = vmread(G_RIP);
             unsafe {
                 if enc == 0x4016 && (val >> 31) & 1 == 1 {
@@ -6021,7 +6114,9 @@ unsafe fn vmwrite_op(n: &mut Nested, regs: *mut GuestRegisters) {
     if let Some(p) = shadow_of(n, n.cur) {
         unsafe { ptr::write_volatile(p.add(enc as usize), val & field_mask(enc)) };
         tab(n).vmcs[n.cur as usize].dirty = true;
-        launch_count(n, 0);
+        if !LEAN {
+            launch_count(n, 0);
+        }
         unsafe { ok_flags() };
     } else {
         unsafe { fail_valid(n, ERR_UNSUPPORTED_FIELD) };
@@ -6463,12 +6558,39 @@ static GUEST_COPY: &[u32] = &[
     G_LINK_PTR,
 ];
 
+static mut KNOWN02: [crate::fields::Known; AP_MAX + 1] = [const { crate::fields::Known::new() }; AP_MAX + 1];
+
+/// What vmcs02 of this core holds, or None without `lean-exits`. Call it only from that core.
+/// Any exit from L2 that takes the full path forgets it, because that path may write vmcs02.
+unsafe fn known02<'a>(n: &Nested) -> Option<&'a mut crate::fields::Known> {
+    let i = n.pc_idx as usize;
+    let first = ptr::addr_of_mut!(KNOWN02) as *mut crate::fields::Known;
+    (LEAN && i <= AP_MAX).then(|| unsafe { &mut *first.add(i) })
+}
+
 unsafe fn merge(n: &mut Nested) -> bool {
     let mut bad = 0u64;
     let mut first: u32 = 0;
+    let mut known = unsafe { known02(n) };
+    if !n.l2_launched {
+        if let Some(k) = known.as_deref_mut() {
+            k.forget();
+        }
+    }
     macro_rules! w {
         ($f:expr, $v:expr) => {
-            if !vmwrite($f, $v) {
+            let (f, v): (u32, u64) = ($f, $v);
+            let v = v & field_mask(f);
+            if LEAN && known.as_ref().is_some_and(|k| k.holds(f, v)) {
+                // vmcs02 already has it.
+            } else if vmwrite(f, v) {
+                if let Some(k) = known.as_deref_mut() {
+                    k.note(f, v);
+                }
+            } else {
+                if let Some(k) = known.as_deref_mut() {
+                    k.drop_field(f);
+                }
                 bad += 1;
                 if bad == 1 {
                     first = $f;
@@ -6550,7 +6672,7 @@ unsafe fn merge(n: &mut Nested) -> bool {
     req |= l1_proc & PROC_FROM_L1;
     if req & 4 != 0 {
         let rip87 = shadow_get(s, G_RIP);
-        unsafe {
+        if !LEAN { unsafe {
             let mut already_on = false;
             let mut k89 = 0u64;
             while k89 < MERGE_N {
@@ -6562,7 +6684,7 @@ unsafe fn merge(n: &mut Nested) -> bool {
                 MERGE_N += 1;
                 crate::ser!("| entry with bit2 (new): rip=0x{:x} off=0x{:x}\r\n", rip87, rip87 & 0xFFF);
             }
-        }
+        } }
         let off87 = rip87 & 0xFFF;
         let core104 = unsafe { pc(n) };
         if off87 == 0x35 && !core104.is_null() && unsafe { (*core104).from_call11 != 0 } {
@@ -6618,7 +6740,7 @@ unsafe fn merge(n: &mut Nested) -> bool {
     }
     let proc2 = adjust_ctl(req2, 2);
     let cr0_force = {
-        let f = rdmsr(IA32_VMX_CR0_FIXED0);
+        let f = crate::vmm::vmx_cap(IA32_VMX_CR0_FIXED0);
         if proc2 & PROC2_UNRESTRICTED != 0 { f & !0x8000_0001u64 } else { f }
     };
     let mut exit_want = EXIT_SAVE_DEBUG | EXIT_HOST_ADDR_SPACE;
@@ -6649,7 +6771,7 @@ unsafe fn merge(n: &mut Nested) -> bool {
         && unsafe { seen_new(key(12, entry_want ^ entryc, exit_want ^ exitc, 0)) } {
         crate::ser!("| merge: WARNING the CPU does not accept all controls: entry wanted 0x{:x} got 0x{:x}, exit wanted 0x{:x} got 0x{:x}\r\n", entry_want, entryc, exit_want, exitc);
     }
-    {
+    if !LEAN {
         let now_val = [pin, proc, proc2, exitc, entryc, eptp02];
         if n.eptp12 != 0 {
             unsafe { remember_eptp(n.eptp12) };
@@ -6684,7 +6806,10 @@ unsafe fn merge(n: &mut Nested) -> bool {
     w!(C_EXCEPTION_BITMAP, exc | (1 << 8));
     let mb12 = shadow_get(s, C_MSR_BITMAP);
     let mb02base = if mb12 != 0 && mb12 & 0xFFF == 0 { mb12 } else { n.msr_bitmap02 };
-    let mb02 = if TRAP_ICR && mb02base != 0 && n.msr_bitmap02 != 0 {
+    // The ICR and EOI traps only serve the log. Without them L2 takes exactly the MSR exits L1 asks for.
+    let mb02 = if LEAN {
+        mb02base
+    } else if TRAP_ICR && mb02base != 0 && n.msr_bitmap02 != 0 {
         let priv_pa = n.msr_bitmap02;
         if mb02base != priv_pa {
             unsafe { ptr::copy_nonoverlapping(mb02base as *const u8, priv_pa as *mut u8, 0x1000) };
@@ -6710,7 +6835,7 @@ unsafe fn merge(n: &mut Nested) -> bool {
     w!(C_PLE_WINDOW, shadow_get(s, C_PLE_WINDOW));
     w!(C_TSC_OFFSET, shadow_get(s, C_TSC_OFFSET));
     let ei65 = shadow_get(s, C_ENTRY_INTR_INFO);
-    if ei65 & (1u64 << 31) != 0 {
+    if !LEAN && ei65 & (1u64 << 31) != 0 {
         unsafe {
             INJ += 1;
             INJ_VEC[(ei65 & 0xFF) as usize] += 1;
@@ -6754,7 +6879,7 @@ unsafe fn merge(n: &mut Nested) -> bool {
     }
     w!(G_RFLAGS, shadow_get(s, G_RFLAGS) | 2);
     w!(G_CR0, shadow_get(s, G_CR0) | cr0_force);
-    w!(G_CR4, shadow_get(s, G_CR4) | rdmsr(IA32_VMX_CR4_FIXED0));
+    w!(G_CR4, shadow_get(s, G_CR4) | crate::vmm::vmx_cap(IA32_VMX_CR4_FIXED0));
     w!(G_EFER, guest_efer);
 
     unsafe { crate::cmos::mark(0x15) };
@@ -6798,7 +6923,7 @@ unsafe fn merge(n: &mut Nested) -> bool {
             let want = match enc {
                 G_RFLAGS => (shadow_get(s, enc) | 2) & field_mask(enc),
                 G_CR0 => (shadow_get(s, enc) | cr0_force) & field_mask(enc),
-                G_CR4 => (shadow_get(s, enc) | rdmsr(IA32_VMX_CR4_FIXED0)) & field_mask(enc),
+                G_CR4 => (shadow_get(s, enc) | crate::vmm::vmx_cap(IA32_VMX_CR4_FIXED0)) & field_mask(enc),
                 _ => shadow_get(s, enc) & field_mask(enc),
             };
             if vmread(enc) != want {
@@ -7019,11 +7144,21 @@ fn cpuid_publish(n: &Nested, fast: &crate::cpuid_fast::Core) {
     }
 }
 
+/// Exits after which what Hyper-V said about CPUID may no longer hold.
+unsafe fn cpuid_events(regs: *mut GuestRegisters, reason: u64) {
+    let rcx = unsafe { reg_at_exit(regs, 1) };
+    let stale = match reason {
+        32 => crate::cpuid_fast::changes_cpuid(rcx as u32),
+        18 => crate::cpuid_fast::hypercall_changes_cpuid(rcx),
+        _ => false,
+    };
+    if stale {
+        crate::cpuid_fast::SHARED.forget();
+    }
+}
+
 /// CPUID from L2, before anything else looks at the exit. True if SEPC answered it and L2 can go on.
 unsafe fn cpuid_direct(n: &mut Nested, regs: *mut GuestRegisters) -> bool {
-    if unsafe { vmread(F_EXIT_REASON) } & 0xFFFF_FFFF != EXIT_CPUID as u64 {
-        return false;
-    }
     let (Some(vmcs), Some(fast)) = (shadow_cur_gpa(n), unsafe { cpuid_fast(n) }) else {
         return false;
     };
@@ -7033,12 +7168,22 @@ unsafe fn cpuid_direct(n: &mut Nested, regs: *mut GuestRegisters) -> bool {
     let next = crate::cpuid_fast::next_rip(unsafe { vmread(G_RIP) }, unsafe { vmread(F_EXIT_INSTR_LEN) });
     // Single-stepping (by Windows or by Hyper-V), a breakpoint on this CPUID and an STI or MOV SS just
     // before it need more than a new RIP: Hyper-V handles them.
-    let stepped = shadow_of(n, n.cur).map_or(true, |s| shadow_get(s, C_PROCBASED) & PROC_TRAP_FLAG != 0);
+    let Some(s) = shadow_of(n, n.cur) else {
+        return false;
+    };
+    let stepped = shadow_get(s, C_PROCBASED) & PROC_TRAP_FLAG != 0;
     let simple = !stepped && unsafe { vmread(G_RFLAGS) } & RFLAGS_TF_RF == 0 && unsafe { vmread(G_INTERRUPTIBILITY) } & 3 == 0;
     let (Some(next), true) = (next, simple) else {
         return false;
     };
-    let Some([a, b, c, d]) = fast.serve(sh, vmcs, n.eptp12, leaf, sub) else {
+    // L2 sees the bits Hyper-V owns through the read shadow.
+    let cr4 = if crate::cpuid_fast::follows_cr4(leaf) {
+        let owned = shadow_get(s, C_CR4_MASK);
+        (unsafe { vmread(G_CR4) } & !owned) | (shadow_get(s, C_CR4_SHADOW) & owned)
+    } else {
+        0
+    };
+    let Some([a, b, c, d]) = fast.serve(sh, vmcs, n.eptp12, leaf, sub, cr4) else {
         fast.reflected(sh, vmcs, n.eptp12, leaf, sub, next, unsafe { vmread(G_RSP) });
         return false;
     };
@@ -7071,8 +7216,26 @@ unsafe fn cpuid_learn(n: &Nested, regs: *mut GuestRegisters) {
 }
 
 pub unsafe extern "sysv64" fn exit_entry2(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
-    if crate::cpuid_fast::ON && !n.is_null() && !regs.is_null() && unsafe { cpuid_direct(&mut *n, regs) } {
-        return 5;
+    if (LEAN || crate::cpuid_fast::ON) && !n.is_null() && !regs.is_null() {
+        let n = unsafe { &mut *n };
+        let reason = unsafe { vmread(F_EXIT_REASON) } & 0xFFFF_FFFF;
+        if crate::cpuid_fast::ON {
+            if reason == EXIT_CPUID as u64 {
+                if unsafe { cpuid_direct(n, regs) } {
+                    return 5;
+                }
+            } else {
+                unsafe { cpuid_events(regs, reason) };
+            }
+        }
+        if LEAN {
+            if let Some(r) = unsafe { lean_l2(n, regs, reason) } {
+                return r;
+            }
+            if let Some(k) = unsafe { known02(n) } {
+                k.forget();
+            }
+        }
     }
     let p = unsafe { pc(n) };
     let (r, _) = unsafe { enters(p, true) };
@@ -7092,6 +7255,53 @@ pub unsafe extern "sysv64" fn exit_entry2(n: *mut Nested, regs: *mut GuestRegist
 /// Call it while vmcs02 is current.
 unsafe fn l2_cpl() -> u64 {
     (unsafe { vmread(G_SS_AR) } >> 5) & 3
+}
+
+/// Only the kernel can make VTL calls. Hyper-V rejects a VMCALL from CPL > 0, so it must not touch this
+/// mark, which `merge` uses to drop an interrupt-window request.
+unsafe fn note_vtl_call(core: *mut PerCpu, rcx: u64, rbx: u64) {
+    if core.is_null() || unsafe { l2_cpl() } != 0 {
+        return;
+    }
+    if rcx == 0x11 && rbx & 0xFF != 0 {
+        unsafe { (*core).from_call11 = 1 };
+    } else if rcx == 0x12 {
+        unsafe { (*core).from_call11 = 0 };
+    }
+}
+
+/// An exit from L2 that goes to L1, without the diagnostics of `exit_entry2_c`. None if this exit takes
+/// the full path: exceptions and NMIs, entry failures, INIT, our own timer, the channel, the rare ones.
+unsafe fn lean_l2(n: &mut Nested, regs: *mut GuestRegisters, reason: u64) -> Option<u64> {
+    if n.stats2[S2_EXITS] < LEAN_AFTER {
+        return None;
+    }
+    // 1 interrupt, 7 interrupt window, 10 CPUID, 12 HLT, 18 VMCALL, 28 CR access, 29 DR access, 30 I/O,
+    // 31 RDMSR, 32 WRMSR, 40 PAUSE, 43 TPR, 46-47 descriptor tables, 48 EPT, 54 WBINVD, 55 XSETBV.
+    if !matches!(reason, 1 | 7 | 10 | 12 | 18 | 28..=32 | 40 | 43 | 46..=48 | 54 | 55) {
+        return None;
+    }
+    if reason == EXIT_CPUID as u64
+        && n.channel != 0
+        && unsafe { reg_at_exit(regs, 0) } as u32 == crate::channel_logic::LEAF
+    {
+        return None;
+    }
+    let s = shadow_of(n, n.cur)?;
+    n.stats2[S2_EXITS] += 1;
+    n.last_reason2 = reason;
+    let core = unsafe { pc(n) };
+    if !core.is_null() {
+        // The reports about stopped cores would read these as "still in the last handler" and "only ticks".
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!((*core).watch_l0), 0);
+            ptr::write_volatile(ptr::addr_of_mut!((*core).tick_l2), 0);
+        }
+    }
+    if reason == EXIT_VMCALL as u64 {
+        unsafe { note_vtl_call(core, reg_at_exit(regs, 1), reg_at_exit(regs, 3)) };
+    }
+    Some(unsafe { hand_to_l1(n, s, reason as u32, true) })
 }
 
 unsafe fn exit_entry2_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
@@ -7491,15 +7701,7 @@ unsafe fn exit_entry2_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
                 let rb82 = unsafe { reg_at_exit(regs, 3) };
                 let ra81 = unsafe { reg_at_exit(regs, 0) };
                 unsafe { VTLRET_N += 1 };
-                // Only the kernel can make VTL calls. Hyper-V rejects a VMCALL from CPL > 0, so it
-                // must not touch this mark, which `merge` uses to drop an interrupt-window request.
-                if !core.is_null() && unsafe { l2_cpl() } == 0 {
-                    if rc81 == 0x11 && (rb82 & 0xFF) != 0 {
-                        unsafe { (*core).from_call11 = 1 };
-                    } else if rc81 == 0x12 {
-                        unsafe { (*core).from_call11 = 0 };
-                    }
-                }
+                unsafe { note_vtl_call(core, rc81, rb82) };
                 if rc81 == 0x11 {
                     if rb82 & 0xFF == 0 { unsafe { C11_BL0 += 1 } } else { unsafe { C11_BL2 += 1 } }
                     unsafe {
@@ -7805,6 +8007,13 @@ unsafe fn exit_entry2_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
         unsafe { crate::cmos::crumb(crate::phase::RESUMED_TICK) };
         return 5;
     }
+    unsafe { hand_to_l1(n, s, reason, false) }
+}
+
+/// Turns this exit from L2 into a VM exit of L1: saves L2 into vmcs12, loads the host state of L1 into
+/// vmcs01. `lean` leaves the diagnostics out and remembers what vmcs02 holds for the next `merge`.
+unsafe fn hand_to_l1(n: &mut Nested, s: *mut u64, reason: u32, lean: bool) -> u64 {
+    let mut known = if lean { unsafe { known02(n) } } else { None };
     for &enc in &[
         F_EXIT_REASON,
         F_EXIT_QUAL,
@@ -7822,28 +8031,45 @@ unsafe fn exit_entry2_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
     }
     if shadow_get(s, F_EXIT_REASON) & (1 << 31) == 0 {
         let ei = shadow_get(s, C_ENTRY_INTR_INFO);
+        if !lean {
             unsafe { CLR31 += 1 };
+        }
         if ei & (1 << 31) != 0 {
-            if ei & 0xFF == 0xd1 {
+            if let Some(k) = known.as_deref_mut() {
+                k.drop_field(C_ENTRY_INTR_INFO); // The processor cleared its valid bit.
+            }
+            if !lean && ei & 0xFF == 0xd1 {
                 unsafe { CLOCK_INJ_N += 1 };
             }
             unsafe { ptr::write_volatile(s.add(C_ENTRY_INTR_INFO as usize), ei & !(1u64 << 31)) };
-            if crate::serial::present() && unsafe { seen_new(key(9, ei, reason as u64, 0)) } {
+            if !lean && crate::serial::present() && unsafe { seen_new(key(9, ei, reason as u64, 0)) } {
                 crate::ser!("| nested: entry_intr_info 0x{:x} -> 0x{:x} valid bit cleared at exit {} (VMCS slot {})\r\n", ei, ei & !(1u64 << 31), reason, n.cur);
             }
         }
     }
     for &enc in GUEST_COPY {
-        let v = unsafe { vmread(enc) };
-        unsafe { ptr::write_volatile(s.add(enc as usize), v & field_mask(enc)) };
+        let v = unsafe { vmread(enc) } & field_mask(enc);
+        unsafe { ptr::write_volatile(s.add(enc as usize), v) };
+        if let Some(k) = known.as_deref_mut() {
+            k.note(enc, v);
+        }
     }
     unsafe {
         let e12 = shadow_get(s, C_ENTRY_CTLS);
-        let ia32e = vmread(C_ENTRY_CTLS) & ENTRY_IA32E_GUEST;
+        let entry02 = vmread(C_ENTRY_CTLS);
+        let ia32e = entry02 & ENTRY_IA32E_GUEST;
         ptr::write_volatile(s.add(C_ENTRY_CTLS as usize), (e12 & !ENTRY_IA32E_GUEST) | ia32e);
+        let efer = vmread(G_EFER);
         if shadow_get(s, C_EXIT_CTLS) & EXIT_SAVE_EFER != 0 {
-            ptr::write_volatile(s.add(G_EFER as usize), vmread(G_EFER));
+            ptr::write_volatile(s.add(G_EFER as usize), efer);
         }
+        if let Some(k) = known.as_deref_mut() {
+            k.note(C_ENTRY_CTLS, entry02);
+            k.note(G_EFER, efer);
+        }
+    }
+    if SHADOWING {
+        unsafe { shadow::push(n) };
     }
     if !vmptrld(n.vmcs01) {
         n.stats2[S2_NOVMCS01] += 1;
@@ -8344,9 +8570,9 @@ unsafe fn reflect(n: &mut Nested, s: *mut u64) {
     rw(n, G_RIP, h!(H_RIP));
     rw(n, G_RSP, h!(H_RSP));
     rw(n, G_RFLAGS, RFLAGS_HOST);
-    rw(n, G_CR0, h!(H_CR0) | rdmsr(IA32_VMX_CR0_FIXED0));
+    rw(n, G_CR0, h!(H_CR0) | crate::vmm::vmx_cap(IA32_VMX_CR0_FIXED0));
     rw(n, G_CR3, h!(H_CR3));
-    rw(n, G_CR4, h!(H_CR4) | rdmsr(IA32_VMX_CR4_FIXED0));
+    rw(n, G_CR4, h!(H_CR4) | crate::vmm::vmx_cap(IA32_VMX_CR4_FIXED0));
     let dr0 = unsafe { pc(n) };
     let dr7 = if !dr0.is_null() && unsafe { (*dr0).dr0_state } == 1 { 0x40F } else { 0x400 };
     rw(n, G_DR7, dr7);
@@ -8392,12 +8618,18 @@ unsafe fn reflect(n: &mut Nested, s: *mut u64) {
     rw(n, G_SYSENTER_CS, h!(H_SYSENTER_CS));
     rw(n, G_SYSENTER_ESP, h!(H_SYSENTER_ESP));
     rw(n, G_SYSENTER_EIP, h!(H_SYSENTER_EIP));
-    unsafe { reflect_reflect(n, s) };
+    if !LEAN {
+        unsafe { reflect_reflect(n, s) };
+    }
 }
 
 unsafe fn rw(n: &mut Nested, f: u32, v: u64) {
     if (n.nrefl as usize) < REFL_MAX {
         let old = unsafe { vmread(f) };
+        // L1 comes back to the same host state it left with, so most fields already match.
+        if LEAN && old == v {
+            return;
+        }
         n.refl_f[n.nrefl as usize] = f;
         n.refl_v[n.nrefl as usize] = old;
         n.nrefl += 1;
@@ -8899,6 +9131,11 @@ pub unsafe fn selftest(bs: &BootServices, n: *mut Nested) -> bool {
         n2_ran = true;
     }
 
+    #[cfg(feature = "exit-test")]
+    if r.nfailed == 0 && !n.is_null() {
+        unsafe { exit_test::run(bs, &mut *n, &mut r, &mut txt) };
+    }
+
     let total = r.pass + r.fail;
     let n2_pass = r.pass - n1_pass;
     let n2_total = total - n1_total;
@@ -9385,7 +9622,10 @@ l1_run:
     lea rax, [rip + 8f]
     mov [rdi + {ctx_cont_rip}], rax
     lea rax, [rdi + {ctx_vmcs12}]
+    cmp qword ptr [rax], 0
+    je 6f
     vmptrld [rax]
+6:
     mov rax, {n2_xmm_l1}
     movq xmm1, rax
     test rsi, rsi
