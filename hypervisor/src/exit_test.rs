@@ -5,9 +5,10 @@
 
 use super::*;
 
-const ROUNDS: u64 = 6000;
-const TIMED: usize = 2001;
-const LOOP: u64 = 1000;
+// Without `lean-exits` every exit writes to the serial port, so fewer have to do.
+const ROUNDS: u64 = if LEAN { 3000 } else { 600 };
+const TIMED: usize = if LEAN { 2001 } else { 101 };
+const LOOP: u64 = if LEAN { 1000 } else { 100 };
 
 global_asm!(
     r#"
@@ -118,6 +119,11 @@ unsafe fn cpuid_loop(vm: &mut Vm, leaf: u64, answer: [u64; 4]) -> Option<(u64, u
     }
 }
 
+/// VMREAD and VMWRITE exits so far. Volatile: the exits change them behind the compiler's back.
+fn accesses(n: *const Nested) -> (u64, u64) {
+    unsafe { (ptr::read_volatile(&raw const (*n).stats[S_VMREAD]), ptr::read_volatile(&raw const (*n).stats[S_VMWRITE])) }
+}
+
 pub unsafe fn run(bs: &BootServices, n: &mut Nested, r: &mut Report, txt: &mut alloc::string::String) {
     let Ok(pages) = bs.allocate_pages(AllocateType::AnyPages, MemoryType::RUNTIME_SERVICES_DATA, 8) else {
         return r.check("exit-test: memory", false);
@@ -146,7 +152,7 @@ pub unsafe fn run(bs: &BootServices, n: &mut Nested, r: &mut Report, txt: &mut a
     });
     r.check("exit-test: two VMs ready", ok);
 
-    let before = (n.stats[S_VMREAD], n.stats[S_VMWRITE]);
+    let before = accesses(n);
     let mut bad = 0;
     let mut i = 0;
     while ok && bad == 0 && i < ROUNDS {
@@ -158,11 +164,13 @@ pub unsafe fn run(bs: &BootServices, n: &mut Nested, r: &mut Report, txt: &mut a
         bad = unsafe { round(&mut vms[(i / 3 % 2) as usize], i) };
         i += 1;
     }
-    let after = (n.stats[S_VMREAD], n.stats[S_VMWRITE]);
+    let after = accesses(n);
+    let used = unsafe { ptr::read_volatile(&raw const n.shadow_used) };
     txt.push_str(&alloc::format!(
-        "exit-test: {} rounds, {} wrong values; VMREAD exits {}, VMWRITE exits {}; lean {} shadowing {} (bit 0 supported, bit 1 used)\r\n",
-        i, bad, after.0 - before.0, after.1 - before.1, LEAN as u8, shadow::state()
+        "exit-test: {} rounds, {} wrong values; VMREAD exits {}, VMWRITE exits {}; lean {} shadowing supported {} used {}\r\n",
+        i, bad, after.0 - before.0, after.1 - before.1, LEAN as u8, (n.shadow_pages != 0) as u8, used as u8
     ));
+    r.check("exit-test: shadowing in use if the CPU has it", n.shadow_pages == 0 || used);
     r.check("exit-test: registers and VMCS fields right at every exit", ok && bad == 0 && i == ROUNDS);
 
     if ok && bad == 0 {

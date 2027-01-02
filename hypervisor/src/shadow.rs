@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::fields::{self, Known};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const C_VMREAD_BITMAP: u32 = 0x2026;
 const C_VMWRITE_BITMAP: u32 = 0x2028;
@@ -15,28 +15,34 @@ const C_VMWRITE_BITMAP: u32 = 0x2028;
 const MISC_WRITE_ANY: u64 = 1 << 29;
 
 struct Core {
-    /// Physical address of the hardware shadow VMCS, 0 if this core cannot use it.
-    pa: u64,
+    /// After an error, this core does not use it any more.
+    broken: bool,
     /// L1 has a current VMCS and its accesses go to the hardware copy.
     on: bool,
     known: Known,
 }
 
-static mut CORES: [Core; AP_MAX + 1] = [const { Core { pa: 0, on: false, known: Known::new() } }; AP_MAX + 1];
-/// The VMREAD bitmap, followed by the VMWRITE bitmap.
-static BITMAPS: AtomicU64 = AtomicU64::new(0);
+static mut CORES: [Core; AP_MAX + 1] = [const { Core { broken: false, on: false, known: Known::new() } }; AP_MAX + 1];
 /// VMREAD and VMWRITE exits that remain, for each field and all cores: candidates for the lists.
 static LEFT: [AtomicU32; fields::SLOTS] = [const { AtomicU32::new(0) }; fields::SLOTS];
-/// Bit 0: the CPU supports it. Bit 1: it has been used.
-static STATE: AtomicU64 = AtomicU64::new(0);
 
 unsafe fn core<'a>(n: &Nested) -> Option<&'a mut Core> {
     let i = n.pc_idx as usize;
-    if i > AP_MAX {
+    if i > AP_MAX || n.shadow_pages == 0 {
         return None;
     }
     let c = unsafe { &mut *(ptr::addr_of_mut!(CORES) as *mut Core).add(i) };
-    (c.pa != 0).then_some(c)
+    (!c.broken).then_some(c)
+}
+
+/// The hardware shadow VMCS of this core.
+fn page(n: &Nested) -> u64 {
+    n.shadow_pages + n.pc_idx as u64 * 0x1000
+}
+
+/// The VMREAD bitmap, followed by the VMWRITE bitmap.
+fn bitmaps(n: &Nested) -> u64 {
+    n.shadow_pages + (AP_MAX as u64 + 1) * 0x1000
 }
 
 pub fn supported() -> bool {
@@ -46,30 +52,31 @@ pub fn supported() -> bool {
         && rdmsr(IA32_VMX_MISC) & MISC_WRITE_ANY != 0
 }
 
-pub unsafe fn prepare(bs: &BootServices, rev: u32) {
+/// Allocates one shadow VMCS for each core and the two bitmaps. Returns their address, or 0 if it cannot be
+/// used. The address is kept in `Nested`: this runs in the image the firmware loaded, while the exits run in
+/// its copy, which has its own statics.
+pub unsafe fn prepare(bs: &BootServices, rev: u32) -> u64 {
     if !supported() {
         crate::ser!("| shadowing: not supported by this CPU, VMREAD and VMWRITE of L1 keep exiting\r\n");
-        return;
+        return 0;
     }
     let pages = AP_MAX + 1 + 2;
     let Ok(pa) = bs.allocate_pages(AllocateType::AnyPages, MemoryType::RUNTIME_SERVICES_DATA, pages) else {
         crate::ser!("| shadowing: no memory, off\r\n");
-        return;
+        return 0;
     };
     unsafe {
         ptr::write_bytes(pa as *mut u8, 0, pages * 0x1000);
         for i in 0..=AP_MAX {
             let vmcs = pa + i as u64 * 0x1000;
             ptr::write_volatile(vmcs as *mut u32, rev | 1 << 31);
-            (*(ptr::addr_of_mut!(CORES) as *mut Core).add(i)).pa = vmcs;
         }
         let maps = pa + (AP_MAX as u64 + 1) * 0x1000;
         fields::bitmaps(&mut *(maps as *mut [u8; 4096]), &mut *((maps + 0x1000) as *mut [u8; 4096]));
-        BITMAPS.store(maps, Relaxed);
     }
-    STATE.store(1, Relaxed);
     crate::ser!("| shadowing: supported, {} fields readable and {} writable by L1 without an exit\r\n",
         fields::SHADOW_READ.len() + fields::SHADOW_WRITE.len(), fields::SHADOW_WRITE.len());
+    pa
 }
 
 /// Table to hardware. Any VMCS may be current before; afterwards none or the same one is, so the caller
@@ -86,13 +93,13 @@ pub unsafe fn push(n: &mut Nested) {
         }
         if !loaded {
             loaded = true;
-            ok = vmptrld(c.pa);
+            ok = vmptrld(page(n));
         }
         ok = ok && vmwrite(f, v);
         c.known.note(f, v);
     }
     if loaded {
-        ok &= vmclear(c.pa); // The processor may keep a VMCS in its caches: L1 must find it in memory.
+        ok &= vmclear(page(n)); // The processor may keep a VMCS in its caches: L1 must find it in memory.
     }
     if !ok {
         unsafe { give_up(n, c) };
@@ -103,7 +110,7 @@ pub unsafe fn push(n: &mut Nested) {
 pub unsafe fn pull(n: &mut Nested) {
     let Some(c) = (unsafe { core(n) }) else { return };
     let (true, Some(s)) = (c.on, shadow_of(n, n.cur)) else { return };
-    if !vmptrld(c.pa) {
+    if !vmptrld(page(n)) {
         return unsafe { give_up(n, c) };
     }
     for &f in &fields::SHADOW_WRITE {
@@ -118,7 +125,7 @@ pub unsafe fn pull(n: &mut Nested) {
         unsafe { ptr::write_volatile(s.add(f as usize), v) };
         tab(n).vmcs[n.cur as usize].dirty = true;
     }
-    if !vmclear(c.pa) {
+    if !vmclear(page(n)) {
         unsafe { give_up(n, c) };
     }
 }
@@ -139,13 +146,13 @@ pub unsafe fn attach(n: &mut Nested) {
     if was_on || !c.on {
         return;
     }
-    let maps = BITMAPS.load(Relaxed);
+    let maps = bitmaps(n);
     let ok = vmwrite(C_VMREAD_BITMAP, maps)
         && vmwrite(C_VMWRITE_BITMAP, maps + 0x1000)
-        && vmwrite(G_LINK_PTR, c.pa)
+        && vmwrite(G_LINK_PTR, page(n))
         && vmwrite(C_PROCBASED2, unsafe { vmread(C_PROCBASED2) } | PROC2_VMCS_SHADOWING);
     if ok {
-        STATE.store(3, Relaxed);
+        n.shadow_used = true;
     } else {
         unsafe { give_up(n, c) };
     }
@@ -167,7 +174,7 @@ unsafe fn give_up(n: &mut Nested, c: &mut Core) {
     let _ = vmptrld(n.vmcs01);
     c.on = true;
     unsafe { detach(n) };
-    c.pa = 0;
+    c.broken = true;
 }
 
 pub fn count(_n: &Nested, enc: u32) {
@@ -176,8 +183,9 @@ pub fn count(_n: &Nested, enc: u32) {
     }
 }
 
-pub fn state() -> u64 {
-    STATE.load(Relaxed)
+/// Bit 0: the CPU supports it. Bit 1: this core has used it.
+pub fn state(n: &Nested) -> u64 {
+    (n.shadow_pages != 0) as u64 | (n.shadow_used as u64) << 1
 }
 
 /// The fields that still cause most exits, most frequent first: (field, exits).

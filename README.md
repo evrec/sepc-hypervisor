@@ -53,7 +53,7 @@ cargo build --release
 cd ..
 ```
 
-`cargo build --release --features fast` builds an experimental variant with cheaper exits, **not yet tested on hardware**. It joins three options, all off by default, that can also be built one at a time:
+`cargo build --release --features fast` builds an experimental variant with cheaper exits. It passes `exit-test` in a virtual machine with one core, but is **not yet tested on hardware** or with Hyper-V. It joins three options, all off by default, that can also be built one at a time:
 
 - `lean-exits`: on the exits that every trip from Windows to Hyper-V and back goes through, SEPC skips its diagnostics and writes only the VMCS fields that changed. The first 4096 exits of each core, one Hyper-V exit in 1024 and the rare kinds of exit keep the full path.
 - `vmcs-shadowing`: Hyper-V reads and writes its most used VMCS fields in hardware, without an exit to SEPC. On a CPU without VMCS shadowing it does nothing.

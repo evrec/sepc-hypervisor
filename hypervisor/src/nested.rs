@@ -327,6 +327,7 @@ pub unsafe fn ap_prepare(
     let c = unsafe { &mut *ctx };
 
     c.pc_idx = i as u16;
+    c.shadow_used = false;
     c.cur = NO_CUR;
     c.vmx_on = false;
     c.vmcs01 = vmcs01;
@@ -1406,6 +1407,10 @@ const _: () = assert!(core::mem::size_of::<Nested>() <= 0xF00);
 pub struct Nested {
     rev_id: u32,
     pub pc_idx: u16,
+    /// Pages for VMCS shadowing, see `shadow::prepare`. 0: the CPU does not support it, or it is not built in.
+    shadow_pages: u64,
+    /// This core has used them.
+    shadow_used: bool,
     pub ram_top: u64,
     pub pcpu: u64,
     pub ap_pool: u64,
@@ -2563,9 +2568,7 @@ pub unsafe fn init(bs: &BootServices, env: HostEnv) -> *mut Nested {
         }
     }
 
-    if SHADOWING {
-        unsafe { shadow::prepare(bs, rev) };
-    }
+    let shadow_pages = if SHADOWING { unsafe { shadow::prepare(bs, rev) } } else { 0 };
 
     let vmcs02 = match bs.allocate_pages(AllocateType::AnyPages, MemoryType::RUNTIME_SERVICES_DATA, 1) {
         Ok(pa) => {
@@ -2581,6 +2584,8 @@ pub unsafe fn init(bs: &BootServices, env: HostEnv) -> *mut Nested {
     let out = ctx_pa as *mut Nested;
     unsafe {
         (*out).rev_id = rev;
+        (*out).shadow_pages = shadow_pages;
+        (*out).shadow_used = false;
         (*out).ram_top = ram_top;
         (*out).pcpu = pcpu_pa;
         (*out).ap_pool = ap_pa;
@@ -6831,8 +6836,11 @@ unsafe fn merge(n: &mut Nested) -> bool {
     w!(C_IO_BITMAP_B, if io_bm_ok { io_bm_b } else { 0 });
     w!(C_VIRTUAL_APIC_ADDR, vapic);
     w!(C_TPR_THRESHOLD, shadow_get(s, C_TPR_THRESHOLD));
-    w!(C_PLE_GAP, shadow_get(s, C_PLE_GAP));
-    w!(C_PLE_WINDOW, shadow_get(s, C_PLE_WINDOW));
+    if proc2 & PROC2_PLE != 0 {
+        // Without PAUSE-loop exiting the processor may not have these fields.
+        w!(C_PLE_GAP, shadow_get(s, C_PLE_GAP));
+        w!(C_PLE_WINDOW, shadow_get(s, C_PLE_WINDOW));
+    }
     w!(C_TSC_OFFSET, shadow_get(s, C_TSC_OFFSET));
     let ei65 = shadow_get(s, C_ENTRY_INTR_INFO);
     if !LEAN && ei65 & (1u64 << 31) != 0 {
@@ -6963,6 +6971,9 @@ unsafe fn merge(n: &mut Nested) -> bool {
             (C_ENTRY_MSR_LOAD_ADDR, en_addr),
             (C_ENTRY_MSR_LOAD_CNT, en_cnt),
         ] {
+            if proc2 & PROC2_PLE == 0 && matches!(enc, C_PLE_GAP | C_PLE_WINDOW) {
+                continue;
+            }
             if vmread(enc) != (want & field_mask(enc)) {
                 diff += 1;
                 if firstdiff == 0 {

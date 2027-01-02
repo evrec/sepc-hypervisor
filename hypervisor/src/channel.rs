@@ -332,7 +332,15 @@ unsafe fn block_info(n: *mut Nested, cr3: u64, out: &mut [u8]) -> u32 {
     // Then what is built in and in use (bit 0 lean exits, 1 shadowing, 2 shadowing supported by the CPU,
     // 3 shadowing used), VMREAD and VMWRITE exits of each core, and the fields that still cause most.
     let end = end + 8 + 32 * (AP_MAX + 1);
-    cl::put_u64(out, end, super::LEAN as u64 | (super::SHADOWING as u64) << 1 | shadow::state() << 2);
+    let mut shadow_state = 0;
+    for i in 0..=AP_MAX {
+        let ctx = if base.is_null() { ptr::null_mut() } else { unsafe { ptr::read_volatile(ptr::addr_of!((*base.add(i)).ctx)) } };
+        if !ctx.is_null() {
+            shadow_state |= shadow::state(unsafe { &*ctx });
+        }
+    }
+    cl::put_u64(out, end, super::LEAN as u64 | (super::SHADOWING as u64) << 1
+        | shadow_state << 2);
     for i in 0..=AP_MAX {
         let ctx = if base.is_null() { ptr::null_mut() } else { unsafe { ptr::read_volatile(ptr::addr_of!((*base.add(i)).ctx)) } };
         if !ctx.is_null() {
