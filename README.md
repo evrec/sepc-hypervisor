@@ -1,3 +1,6 @@
+> [!WARNING]
+> **Attenzione: questa build è attualmente in sviluppo. Si prega di non avviarla se non sapete quello che state facendo.**
+
 # SEPC
 
 SEPC is a Type-1 hypervisor for Intel VT-x, written in Rust. It starts from UEFI before Windows, then boots Windows with **Hyper-V running nested inside it**. From below, it can read the physical and virtual memory of the running system. No driver is loaded in Windows.
