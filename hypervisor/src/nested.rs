@@ -1484,9 +1484,6 @@ pub struct Nested {
     bs: *const BootServices,
     pub post_arm: u32,
     pub channel: u64,
-    // Accumulated negative TSC offset applied to vmcs01 when TSC_HIDE is on.
-    // Stored as two's-complement in a u64 and written verbatim to C_TSC_OFFSET.
-    tsc_adjust: u64,
 }
 
 const LOC_GVA: u64 = 1;
@@ -1780,25 +1777,6 @@ static mut SAMPLE_BASE: Option<(u64, u64, u64)> = None;
 static mut COST_0: Option<(u64, u64, u64)> = None;
 pub(crate) const WD_ON: bool = true;
 
-// --- TSC-exit-latency hiding (stealth; OFF by default) -----------------------
-// When on, each vmcs01 (L1/root) exit subtracts the cycles spent inside the
-// hypervisor from the guest's view of the TSC, by growing a negative
-// C_TSC_OFFSET. RDTSC/RDTSCP are not trapped, so the CPU applies this offset in
-// hardware and a `rdtsc; cpuid; rdtsc` probe sees close to the native cost
-// instead of the full exit round trip.
-//
-// Honest limits: this hides time only on the TSC. A guest that compares the TSC
-// against another clock (HPET, ACPI PM timer, local-APIC timer, wall clock) will
-// see the TSC lag real time, which is itself detectable. Full timing stealth
-// needs those sources handled too. Untested on hardware; keep OFF unless you are
-// deliberately testing it, since a wrong offset can disturb Windows' clock.
-pub(crate) const TSC_HIDE: bool = false;
-// Cycles left visible per exit, so CPUID does not look impossibly (sub-native) fast.
-const TSC_HIDE_KEEP: u64 = 64;
-// Upper bound on what a single exit may hide, so one pathological slow exit
-// (serial drain, first-touch paths) cannot warp the guest clock.
-const TSC_HIDE_MAX_STEP: u64 = 1 << 20;
-
 unsafe fn wd_panel(n: &Nested) -> *mut u64 {
     (n as *const Nested as *mut u8).add(WD_OFF) as *mut u64
 }
@@ -1892,41 +1870,17 @@ pub unsafe fn watchdog_dump() -> alloc::string::String {
 pub(crate) const BUILD_LABEL: &str = "sepc-2026-12-29";
 
 pub unsafe extern "sysv64" fn exit_entry(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
-    let t_in = if TSC_HIDE { rdtsc() } else { 0 };
     let p = unsafe { pc(n) };
     let (_, before_val) = unsafe { enters(p, false) };
     if !n.is_null() {
         unsafe { watch_l1(&mut *n, p, before_val) };
     }
     let r = unsafe { exit_entry_c(n, regs) };
-    // vmcs01 is the current VMCS here: any L2 excursion inside exit_entry_c
-    // reloads it before returning. Hide the handler residence from the guest's
-    // TSC before we resume. Done after exit_entry_c (so it covers the real work)
-    // but before the serial drain below (debug-only, not part of the hot path).
-    if TSC_HIDE && !n.is_null() {
-        unsafe { tsc_hide_update(&mut *n, t_in) };
-    }
     if !n.is_null() && unsafe { (*n).pc_idx } == 0 {
         crate::serial::drain();
     }
     unsafe { watch_exits(p) };
     r
-}
-
-/// Grow the negative vmcs01 TSC offset by (roughly) the cycles this exit spent
-/// in the hypervisor, so a guest timing a forced exit (CPUID) sees close to the
-/// native cost. Clamped so a single slow exit cannot warp the clock, and a small
-/// baseline is left visible so the probe is not suspiciously sub-native.
-unsafe fn tsc_hide_update(n: &mut Nested, t_in: u64) {
-    let residence = rdtsc().wrapping_sub(t_in);
-    let hide = residence
-        .saturating_sub(TSC_HIDE_KEEP)
-        .min(TSC_HIDE_MAX_STEP);
-    if hide == 0 {
-        return;
-    }
-    n.tsc_adjust = n.tsc_adjust.wrapping_sub(hide);
-    let _ = vmwrite(C_TSC_OFFSET, n.tsc_adjust);
 }
 
 unsafe fn exit_entry_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {

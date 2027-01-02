@@ -138,7 +138,6 @@ pub(crate) const C_ENTRY_INTR_INFO: u32 = 0x4016;
 pub(crate) const C_ENTRY_EXC_ERR: u32 = 0x4018;
 pub(crate) const C_ENTRY_INSTR_LEN: u32 = 0x401A;
 
-pub(crate) const PROC_USE_TSC_OFFSET: u64 = 1 << 3;
 pub(crate) const PROC_TPR_SHADOW: u64 = 1 << 21;
 pub(crate) const PROC_INTR_WINDOW: u64 = 1 << 2;
 pub(crate) const PROC_NMI_WINDOW: u64 = 1 << 22;

@@ -2331,14 +2331,7 @@ fn setup_vmcs(regs: &GuestRegisters, ctx: SetupCtx) -> Result<(), u32> {
     w(H_RIP, ctx.host_rip)?;
 
     w(C_PINBASED, adjust_ctl(0, 0))?;
-    // Enabling TSC offsetting on vmcs01 is what lets the exit handler hide its
-    // residence from the guest's TSC (see nested::TSC_HIDE). Without this bit the
-    // CPU ignores C_TSC_OFFSET, so only pay the cost when the switch is on.
-    let tsc_off_ctl = if crate::nested::TSC_HIDE { PROC_USE_TSC_OFFSET } else { 0 };
-    w(C_PROCBASED, adjust_ctl(PROC_USE_MSR_BITMAP | PROC_SECONDARY | tsc_off_ctl, 1))?;
-    if crate::nested::TSC_HIDE {
-        w(C_TSC_OFFSET, 0)?;
-    }
+    w(C_PROCBASED, adjust_ctl(PROC_USE_MSR_BITMAP | PROC_SECONDARY, 1))?;
     let proc2 = PROC2_EPT
         | PROC2_RDTSCP
         | PROC2_INVPCID
