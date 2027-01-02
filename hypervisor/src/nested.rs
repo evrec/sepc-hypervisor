@@ -6994,6 +6994,12 @@ pub unsafe extern "sysv64" fn exit_entry2(n: *mut Nested, regs: *mut GuestRegist
     x
 }
 
+/// Privilege level of L2 at this exit: the DPL of SS, as the SDM defines it for VMX.
+/// Call it while vmcs02 is current.
+unsafe fn l2_cpl() -> u64 {
+    (unsafe { vmread(G_SS_AR) } >> 5) & 3
+}
+
 unsafe fn exit_entry2_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
     if !n.is_null() { sample(n); }
     if !n.is_null() && unsafe { (*n).pc_idx } == 0 {
@@ -7391,7 +7397,9 @@ unsafe fn exit_entry2_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
                 let rb82 = unsafe { reg_at_exit(regs, 3) };
                 let ra81 = unsafe { reg_at_exit(regs, 0) };
                 unsafe { VTLRET_N += 1 };
-                if !core.is_null() {
+                // Only the kernel can make VTL calls. Hyper-V rejects a VMCALL from CPL > 0, so it
+                // must not touch this mark, which `merge` uses to drop an interrupt-window request.
+                if !core.is_null() && unsafe { l2_cpl() } == 0 {
                     if rc81 == 0x11 && (rb82 & 0xFF) != 0 {
                         unsafe { (*core).from_call11 = 1 };
                     } else if rc81 == 0x12 {
