@@ -1,5 +1,5 @@
 > [!WARNING]
-> **Attenzione: questa build è attualmente in sviluppo. Si prega di non avviarla se non sapete quello che state facendo.**
+> **Warning: this build is currently under development. Please do not launch it unless you know what you are doing.**
 
 # SEPC
 
