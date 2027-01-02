@@ -10,6 +10,10 @@ description = "SEPC: Type-1 UEFI hypervisor that runs Windows with nested Hyper-
 uefi = { version = "0.28.0", features = ["alloc", "global_allocator", "logger", "panic_handler"] }
 log = "0.4"
 
+[features]
+# Answer some CPUID leaves from Windows in SEPC, without entering Hyper-V. Not yet tested on hardware.
+cpuid-fastpath = []
+
 [profile.dev]
 panic = "abort"
 

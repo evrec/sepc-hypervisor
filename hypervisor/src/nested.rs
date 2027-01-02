@@ -83,6 +83,9 @@ const AR_DATA: u64 = 0xC093;
 const AR_TSS_BUSY: u64 = 0x8B;
 const AR_UNUSABLE: u64 = 1 << 16;
 const RFLAGS_HOST: u64 = 0x2;
+const RFLAGS_TF_RF: u64 = 1 << 8 | 1 << 16;
+/// Monitor trap flag, in the primary processor-based controls.
+const PROC_TRAP_FLAG: u64 = 1 << 27;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2249,6 +2252,9 @@ unsafe fn exit_entry_c(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
                         unsafe { fail_fast(n, crate::cmos::EV_MERGE, n.merge_bad as u16) }
                     }
                     return 3;
+                }
+                if crate::cpuid_fast::ON {
+                    unsafe { cpuid_learn(n, regs) };
                 }
                 unsafe { launch_launch(n, reason) };
                 if crate::serial::present() && (unsafe { !SILENCE_L2 } || n.merge_bad != 0) && unsafe { MRG < 20 } { unsafe { MRG += 1 }; crate::ser!("| nested: merge ok={} bad={}\r\n", n.merge_ok, n.merge_bad); }
@@ -5157,6 +5163,9 @@ unsafe fn vmxon_op(n: &mut Nested, regs: *mut GuestRegisters) {
 }
 
 unsafe fn vmxoff_op(n: &mut Nested, _regs: *mut GuestRegisters) {
+    if crate::cpuid_fast::ON {
+        crate::cpuid_fast::SHARED.forget_roots();
+    }
     n.vmx_on = false;
     n.vmxon_gpa = 0;
     n.cur = NO_CUR;
@@ -5798,6 +5807,9 @@ fn shadow_cur_gpa(n: &Nested) -> Option<u64> {
 }
 
 unsafe fn vmclear_op(n: &mut Nested, regs: *mut GuestRegisters) {
+    if crate::cpuid_fast::ON {
+        crate::cpuid_fast::SHARED.forget();
+    }
     let gpa = match unsafe { operand_pointer(n, regs) } {
         Some(g) => g,
         None => return unsafe { fail_invalid(n) },
@@ -6283,6 +6295,9 @@ unsafe fn microcode(regs: *mut GuestRegisters, speaks: bool) -> [u32; 3] {
     unsafe { core::arch::asm!("wbinvd", options(nostack)) };
     crate::vmm::wrmsr(IA32_BIOS_UPDT_TRIG, gpa);
     let after_val = rev_microcode();
+    if crate::cpuid_fast::ON {
+        crate::cpuid_fast::SHARED.forget();
+    }
     if speaks {
         let (_, _, _, d7) = crate::vmm::cpuid(7, 0);
         crate::ser!("| ucode: loaded in root from gpa=0x{:x}: rev 0x{:x} -> 0x{:x}; CPUID.7.EDX=0x{:x} MD_CLEAR={}\r\n", gpa, before_val, after_val, d7, (d7 >> 10) & 1);
@@ -6979,7 +6994,86 @@ unsafe fn sample(n: *mut Nested) {
             if SAMP_SEC >= 10 { " STOPPED?" } else { "" }, rip, cr3, rfl, act, CLOCK_EOI_N, CLOCK_INJ_N, (*n).stats[S_EXITS], SAMP_SEC);
     }
 }
+static mut CPUID_FAST: [crate::cpuid_fast::Core; AP_MAX + 1] = [const { crate::cpuid_fast::Core::new() }; AP_MAX + 1];
+
+/// What the direct CPUID answers learned on this core. Call it only from that core.
+unsafe fn cpuid_fast<'a>(n: &Nested) -> Option<&'a mut crate::cpuid_fast::Core> {
+    let i = n.pc_idx as usize;
+    let first = ptr::addr_of_mut!(CPUID_FAST) as *mut crate::cpuid_fast::Core;
+    (i <= AP_MAX).then(|| unsafe { &mut *first.add(i) })
+}
+
+/// One cache line per core, because each direct answer writes it.
+#[repr(align(64))]
+struct CpuidStats([core::sync::atomic::AtomicU64; 4]);
+
+/// Per core, for the memory reader: what `cpuid_fast::Core::stats` returns.
+static CPUID_STATS: [CpuidStats; AP_MAX + 1] =
+    [const { CpuidStats([const { core::sync::atomic::AtomicU64::new(0) }; 4]) }; AP_MAX + 1];
+
+fn cpuid_publish(n: &Nested, fast: &crate::cpuid_fast::Core) {
+    if let Some(row) = CPUID_STATS.get(n.pc_idx as usize) {
+        for (a, v) in row.0.iter().zip(fast.stats()) {
+            a.store(v, FATAL_RLX);
+        }
+    }
+}
+
+/// CPUID from L2, before anything else looks at the exit. True if SEPC answered it and L2 can go on.
+unsafe fn cpuid_direct(n: &mut Nested, regs: *mut GuestRegisters) -> bool {
+    if unsafe { vmread(F_EXIT_REASON) } & 0xFFFF_FFFF != EXIT_CPUID as u64 {
+        return false;
+    }
+    let (Some(vmcs), Some(fast)) = (shadow_cur_gpa(n), unsafe { cpuid_fast(n) }) else {
+        return false;
+    };
+    let leaf = unsafe { reg_at_exit(regs, 0) } as u32;
+    let sub = unsafe { reg_at_exit(regs, 1) } as u32;
+    let sh = &crate::cpuid_fast::SHARED;
+    let next = crate::cpuid_fast::next_rip(unsafe { vmread(G_RIP) }, unsafe { vmread(F_EXIT_INSTR_LEN) });
+    // Single-stepping (by Windows or by Hyper-V), a breakpoint on this CPUID and an STI or MOV SS just
+    // before it need more than a new RIP: Hyper-V handles them.
+    let stepped = shadow_of(n, n.cur).map_or(true, |s| shadow_get(s, C_PROCBASED) & PROC_TRAP_FLAG != 0);
+    let simple = !stepped && unsafe { vmread(G_RFLAGS) } & RFLAGS_TF_RF == 0 && unsafe { vmread(G_INTERRUPTIBILITY) } & 3 == 0;
+    let (Some(next), true) = (next, simple) else {
+        return false;
+    };
+    let Some([a, b, c, d]) = fast.serve(sh, vmcs, n.eptp12, leaf, sub) else {
+        fast.reflected(sh, vmcs, n.eptp12, leaf, sub, next, unsafe { vmread(G_RSP) });
+        return false;
+    };
+    if !vmwrite(G_RIP, next) {
+        return false;
+    }
+    unsafe {
+        reg_set_exit(regs, 0, a as u64);
+        reg_set_exit(regs, 3, b as u64);
+        reg_set_exit(regs, 1, c as u64);
+        reg_set_exit(regs, 2, d as u64);
+    }
+    n.stats2[S2_EXITS] += 1;
+    cpuid_publish(n, fast);
+    true
+}
+
+/// Hyper-V is about to enter L2: if that completes a CPUID, learn the answer.
+unsafe fn cpuid_learn(n: &Nested, regs: *mut GuestRegisters) {
+    let (Some(vmcs), Some(s), Some(fast)) = (shadow_cur_gpa(n), shadow_of(n, n.cur), unsafe { cpuid_fast(n) }) else {
+        return;
+    };
+    if !fast.is_waiting() {
+        return;
+    }
+    let plain = shadow_get(s, C_ENTRY_INTR_INFO) & (1 << 31) == 0;
+    let answer = unsafe { [reg_at_exit(regs, 0), reg_at_exit(regs, 3), reg_at_exit(regs, 1), reg_at_exit(regs, 2)] };
+    fast.entering(&crate::cpuid_fast::SHARED, vmcs, n.eptp12, shadow_get(s, G_RIP), shadow_get(s, G_RSP), plain, answer);
+    cpuid_publish(n, fast);
+}
+
 pub unsafe extern "sysv64" fn exit_entry2(n: *mut Nested, regs: *mut GuestRegisters) -> u64 {
+    if crate::cpuid_fast::ON && !n.is_null() && !regs.is_null() && unsafe { cpuid_direct(&mut *n, regs) } {
+        return 5;
+    }
     let p = unsafe { pc(n) };
     let (r, _) = unsafe { enters(p, true) };
     if !n.is_null() {

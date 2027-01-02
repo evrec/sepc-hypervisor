@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod channel_logic;
 mod cmos;
+mod cpuid_fast;
 mod dbg;
 mod phase;
 mod gate;

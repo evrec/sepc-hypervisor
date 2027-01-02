@@ -319,7 +319,15 @@ unsafe fn block_info(n: *mut Nested, cr3: u64, out: &mut [u8]) -> u32 {
         cl::put_u32(out, o + 236, LATEST_COUNTERS[i][1].load(RLX) as u32);
         i += 1;
     }
-    (0x190 + (AP_MAX + 1) * 240) as u32
+    // After the per-core blocks: is the direct CPUID path built in, then its counters for each core.
+    let end = 0x190 + (AP_MAX + 1) * 240;
+    cl::put_u64(out, end, crate::cpuid_fast::ON as u64);
+    for (i, row) in CPUID_STATS.iter().enumerate() {
+        for (j, a) in row.0.iter().enumerate() {
+            cl::put_u64(out, end + 8 + 32 * i + 8 * j, a.load(RLX));
+        }
+    }
+    (end + 8 + 32 * (AP_MAX + 1)) as u32
 }
 
 unsafe fn block_cr3(n: *mut Nested, out: &mut [u8]) -> u32 {

@@ -103,6 +103,9 @@ class Channel:
         for i in range(cores):
             active, l1, l2, reflected = struct.unpack_from('<4Q', d, 0x190 + 240 * i)
             r['cores'].append((i, active, l1, l2, reflected))
+        end = 0x190 + 240 * cores
+        if len(d) >= end + 8 + 32 * cores and struct.unpack_from('<Q', d, end)[0]:
+            r['cpuid_direct'] = [struct.unpack_from('<4Q', d, end + 8 + 32 * i) for i in range(cores)]
         return r
 
     def walk(self, cr3, va):
@@ -159,10 +162,12 @@ def main():
         if a.cmd == 'info':
             r = c.info()
             for k, v in r.items():
-                if k != 'cores':
+                if k not in ('cores', 'cpuid_direct'):
                     print(f'{k:15} {v if isinstance(v, str) or k in ("tsc_hz", "served_by_core") else hex(v)}')
             for i, active, l1, l2, reflected in r['cores']:
                 print(f'core {i}: active={active} l1_exits={l1} l2_exits={l2} reflected={reflected}')
+            for i, (hits, learned, rechecks, banned) in enumerate(r.get('cpuid_direct', ())):
+                print(f'core {i}: cpuid_direct={hits} learned={learned} rechecked={rechecks} given_back={banned:#x}')
         elif a.cmd == 'phys':
             dump(a.pa, c.phys(a.pa, a.length))
         elif a.cmd == 'virt':
