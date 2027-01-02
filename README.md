@@ -28,6 +28,7 @@ SEPC is a Type-1 hypervisor for Intel VT-x, written in Rust. It starts from UEFI
 | `hypervisor/src/vmm.rs` | VMX setup, EPT, L1 exits |
 | `hypervisor/src/nested.rs` | nested VMX: instruction emulation, VMCS merge, exit reflection, all cores |
 | `hypervisor/src/cpuid_fast.rs` | optional direct answers to `CPUID` from Windows |
+| `hypervisor/src/pcr_report.rs`, `pcr_logic.rs` | optional comparison of the PCRs with the event log at boot |
 | `hypervisor/src/vmcs_logic.rs` | which core's copy of a VMCS is current |
 | `hypervisor/src/channel.rs`, `channel_logic.rs` | in-band memory reader |
 | `hypervisor/src/serial.rs`, `journal.rs`, `cmos.rs`, `dbg.rs` | serial output, boot journal, post-mortem data |
@@ -52,6 +53,8 @@ cd ..
 ```
 
 `cargo build --release --features cpuid-fastpath` builds an experimental variant, **not yet tested on hardware**. SEPC learns Hyper-V's answer to a few `CPUID` leaves that never change, then gives that answer to Windows itself, without entering Hyper-V. Now and then it checks again with Hyper-V. `memreader.py info` shows how often this happens on each core. Learning starts once Windows has read leaf `0x40000003` with the privilege to create partitions, so child VMs always go through Hyper-V.
+
+`--features pcr-report` shows a table at boot, before SEPC does anything else: for PCR 0 to 15, the SHA-256 value read from the TPM and the one recomputed from the event log. Rows that differ are marked. The screen shows the first 8 bytes for 10 seconds; the full values go to `THINHV-PCR.LOG`, on a volume without `\EFI\THINHV`, and to the serial port. It only reads: no PCR is extended and the log is not changed. Equal values do not prove that the TPM or the log is genuine, because both come through the firmware. Only a quote signed by the TPM and checked on another machine does.
 
 From an elevated PowerShell, copy the binary to the EFI system partition, enable all cores and turn on the memory reader:
 

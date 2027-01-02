@@ -13,6 +13,8 @@ log = "0.4"
 [features]
 # Answer some CPUID leaves from Windows in SEPC, without entering Hyper-V. Not yet tested on hardware.
 cpuid-fastpath = []
+# At boot, show each PCR next to the value its event log accounts for. Reads only; waits 10 seconds.
+pcr-report = []
 
 [profile.dev]
 panic = "abort"

@@ -12,6 +12,8 @@ mod gate;
 mod journal;
 mod mp;
 mod nested;
+mod pcr_logic;
+mod pcr_report;
 mod rtimg;
 mod serial;
 mod vmcs_logic;
@@ -441,6 +443,13 @@ fn efi_main(image: Handle, mut st: SystemTable<Boot>) -> Status {
     let rt = st.runtime_services();
     let mut logb = String::new();
     rec(&mut logb, "thinhv: starting Windows...");
+    if pcr_report::ON {
+        // Before SEPC does anything else, so that the table shows the firmware's work only.
+        let table = pcr_report::run(bs, image);
+        logb.push_str(&table);
+        let saved = unsafe { nested::write_log(bs, cstr16!("THINHV-PCR.LOG"), &table) };
+        rec(&mut logb, if saved { "pcr: table saved in THINHV-PCR.LOG" } else { "pcr: table not saved, no writable volume" });
+    }
 
     let jr = unsafe { journal::init(bs) };
     unsafe { journal::push(jr, journal::code::MAIN_ENTER, rt_img.as_ref().map(|i| i.base as u64).unwrap_or(0)) };
