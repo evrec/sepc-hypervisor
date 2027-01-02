@@ -33,6 +33,7 @@ SEPC is a Type-1 hypervisor for Intel VT-x, written in Rust. It starts from UEFI
 | `hypervisor/src/channel.rs`, `channel_logic.rs` | in-band memory reader |
 | `hypervisor/src/serial.rs`, `journal.rs`, `cmos.rs`, `dbg.rs` | serial output, boot journal, post-mortem data |
 | `tools/memreader.py` | command-line memory reader for Windows |
+| `tools/exit-cost.rs` | times an exit from Windows, to compare SEPC with Hyper-V alone |
 | `tools/esp-setup.ps1` | installs the binary and manages its switches |
 
 ## Requirements
@@ -52,7 +53,15 @@ cargo build --release
 cd ..
 ```
 
-`cargo build --release --features cpuid-fastpath` builds an experimental variant, **not yet tested on hardware**. SEPC learns Hyper-V's answer to a few `CPUID` leaves that never change, then gives that answer to Windows itself, without entering Hyper-V. Now and then it checks again with Hyper-V. `memreader.py info` shows how often this happens on each core. Learning starts once Windows has read leaf `0x40000003` with the privilege to create partitions, so child VMs always go through Hyper-V.
+`cargo build --release --features fast` builds an experimental variant with cheaper exits, **not yet tested on hardware**. It joins three options, all off by default, that can also be built one at a time:
+
+- `lean-exits`: on the exits that every trip from Windows to Hyper-V and back goes through, SEPC skips its diagnostics and writes only the VMCS fields that changed. The first 4096 exits of each core, one Hyper-V exit in 1024 and the rare kinds of exit keep the full path.
+- `vmcs-shadowing`: Hyper-V reads and writes its most used VMCS fields in hardware, without an exit to SEPC. On a CPU without VMCS shadowing it does nothing.
+- `cpuid-fastpath`: SEPC itself answers the `CPUID` leaves listed in `cpuid_fast.rs`, which are constant by definition. It reads each one from Hyper-V once per core and VMCS, computes the bits that follow `CR4` at every reply, and drops what it read after the events that can change it. Every other leaf goes to Hyper-V. Child VMs always go through Hyper-V. Adding `cpuid-check` compares an answer with Hyper-V's now and then, for test builds.
+
+None of them changes the TSC or any other clock. `memreader.py info` shows what is in use, the direct `CPUID` replies, and the VMCS fields that still cause exits. `--features exit-test` adds a test at boot: thousands of exits through a small L1 and L2 of its own, checked and timed, with the result on screen and in the self-test log.
+
+To measure the gain, build `rustc -O tools/exit-cost.rs` and run it after starting the PC in each of the three ways: `exit-cost hyperv` with SEPC off, `exit-cost sepc` with the default build, `exit-cost sepc-fast` with the `fast` build. Each run prints the results so far, compared with Hyper-V alone.
 
 `--features pcr-report` shows a table at boot, before SEPC does anything else: for PCR 0 to 15, the SHA-256 value read from the TPM and the one recomputed from the event log. Rows that differ are marked. The screen shows the first 8 bytes for 10 seconds; the full values go to `THINHV-PCR.LOG`, on a volume without `\EFI\THINHV`, and to the serial port. It only reads: no PCR is extended and the log is not changed. Equal values do not prove that the TPM or the log is genuine, because both come through the firmware. Only a quote signed by the TPM and checked on another machine does.
 
